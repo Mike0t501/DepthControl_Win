@@ -1,0 +1,11 @@
+**/bin/
+**/obj/
+artifacts/
+.vs/
+*.user
+*.suo
+Thumbs.db
+
+# Original SDK archives are retained; extracted duplicates stay local.
+/native/gcan/source/dll/
+/native/gcan/source/csharp/

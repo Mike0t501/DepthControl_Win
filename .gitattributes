@@ -1,0 +1,6 @@
+* text=auto eol=lf
+
+# Preserve vendor binaries, headers, archives and the original EDS byte-for-byte.
+native/** -text -whitespace
+reference/** -text -whitespace
+prerequisites/*.exe -text
