@@ -3,7 +3,7 @@ using DepthControl.Core;
 namespace DepthControl.Can;
 
 /// <summary>GCAN classic USBCAN-II C/C+ x64 adapter. Every SDK call is serialized.</summary>
-public sealed class GcanTransport : ICanTransport
+public sealed class GcanTransport : ICanTransport, ICanTrafficSource
 {
     private const uint DeviceType = 4;
     private static readonly SemaphoreSlim ApiGate = new(1, 1);
@@ -13,12 +13,26 @@ public sealed class GcanTransport : ICanTransport
     private CanConnectionOptions options = new();
     private bool deviceOpened;
     private volatile bool connected;
+    private bool trafficSessionOpened;
     public bool IsConnected => connected;
     public string BoardDescription { get; private set; } = "未连接";
     public event Action<CanFrame>? FrameReceived;
     public event Action<string>? Faulted;
+    public event Action<CanTrafficEntry>? TrafficObserved;
 
     public async Task ConnectAsync(CanConnectionOptions connectionOptions, CancellationToken cancellationToken = default)
+    {
+        try { await ConnectCoreAsync(connectionOptions, cancellationToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            CanTraffic.Publish(TrafficObserved, CanTrafficKind.Fault, "GCAN", connectionOptions ?? options,
+                message: "连接失败：" + ex.Message);
+            throw;
+        }
+    }
+
+    private async Task ConnectCoreAsync(CanConnectionOptions connectionOptions, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(connectionOptions);
         if (connectionOptions.Channel > 1) throw new ArgumentOutOfRangeException(nameof(connectionOptions), "CAN 通道必须为 0 或 1。");
@@ -61,6 +75,8 @@ public sealed class GcanTransport : ICanTransport
                 throw;
             }
             finally { ApiGate.Release(); }
+            trafficSessionOpened = true;
+            Observe(CanTrafficKind.Connected);
             receiveCancellation = new CancellationTokenSource();
             receiveTask = ReceiveLoopAsync(receiveCancellation.Token);
         }
@@ -68,6 +84,17 @@ public sealed class GcanTransport : ICanTransport
     }
 
     public async Task SendAsync(CanFrame frame, CancellationToken cancellationToken = default)
+    {
+        try { await SendCoreAsync(frame, cancellationToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            Observe(CanTrafficKind.TxFailed, frame?.Data is null ? null : frame, ex.Message);
+            throw;
+        }
+    }
+
+    private async Task SendCoreAsync(CanFrame frame, CancellationToken cancellationToken)
     {
         ValidateFrame(frame);
         await ApiGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -82,10 +109,12 @@ public sealed class GcanTransport : ICanTransport
                 connected = false;
                 receiveCancellation?.Cancel();
             }
+            else Observe(CanTrafficKind.Tx, frame);
         }
         finally { ApiGate.Release(); }
         if (failure is not null)
         {
+            Observe(CanTrafficKind.Fault, message: failure);
             Faulted?.Invoke(failure);
             throw new IOException(failure);
         }
@@ -117,6 +146,11 @@ public sealed class GcanTransport : ICanTransport
             receiveCancellation?.Dispose();
             receiveCancellation = null;
             receiveTask = null;
+            if (trafficSessionOpened)
+            {
+                trafficSessionOpened = false;
+                Observe(CanTrafficKind.Disconnected);
+            }
         }
         finally { lifecycleGate.Release(); }
     }
@@ -147,7 +181,9 @@ public sealed class GcanTransport : ICanTransport
         catch (Exception ex)
         {
             connected = false;
-            Faulted?.Invoke($"GCAN 接收中断：{ex.Message}");
+            var failure = $"GCAN 接收中断：{ex.Message}";
+            Observe(CanTrafficKind.Fault, message: failure);
+            Faulted?.Invoke(failure);
         }
     }
 
@@ -165,6 +201,8 @@ public sealed class GcanTransport : ICanTransport
             for (var j = 0; j < data.Length; j++) data[j] = native.Data[j];
             frames[i] = new CanFrame(native.Id, data, Environment.TickCount64,
                 native.ExternFlag != 0, native.RemoteFlag != 0);
+            CanTraffic.Publish(TrafficObserved, CanTrafficKind.Rx, "GCAN", options, frames[i],
+                native.TimeStamp, native.TimeFlag);
         }
         return frames;
     }
@@ -203,6 +241,9 @@ public sealed class GcanTransport : ICanTransport
         if (frame.Data.Length > 8 || frame.Id > (frame.Extended ? 0x1FFFFFFFu : 0x7FFu))
             throw new ArgumentOutOfRangeException(nameof(frame), "无效的 CAN 2.0 帧。");
     }
+
+    private void Observe(CanTrafficKind kind, CanFrame? frame = null, string message = "") =>
+        CanTraffic.Publish(TrafficObserved, kind, "GCAN", options, frame, message: message);
 
     public async ValueTask DisposeAsync() => await DisconnectAsync().ConfigureAwait(false);
 }

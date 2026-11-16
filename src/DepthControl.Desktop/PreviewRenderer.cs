@@ -16,18 +16,29 @@ internal static class PreviewRenderer
         var argument = Array.IndexOf(args, "--render-preview");
         if (argument < 0 || argument + 1 == args.Length) return;
         var directory = Path.GetFullPath(args[argument + 1]);
+        if (args.Contains("--preview-min-size")) { window.Width = 1100; window.Height = 740; }
         window.Loaded += async (_, _) =>
         {
             try
             {
                 Directory.CreateDirectory(directory);
-                var names = new[] { "01-control", "02-calibration", "03-settings", "04-log" };
+                var names = new[] { "01-control", "02-calibration", "03-settings", "04-log", "05-depth-monitor" };
                 foreach (var index in Enumerable.Range(0, tabs.Items.Count))
                 {
                     tabs.SelectedIndex = index;
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                     window.UpdateLayout();
                     Capture(window, Path.Combine(directory, names[index] + ".png"));
+                    if ((tabs.Items[index] as TabItem)?.Content is DepthMonitorPanel monitor)
+                    {
+                        monitor.ShowConfigurationPreview();
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        Capture(window, Path.Combine(directory, names[index] + "-configuration.png"));
+                        monitor.ShowProvisionPreview();
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        Capture(window, Path.Combine(directory, names[index] + "-provision.png"));
+                        monitor.ShowOverviewPreview();
+                    }
                 }
             }
             catch (Exception e) { File.WriteAllText(Path.Combine(directory, "render-error.txt"), e.ToString()); }
