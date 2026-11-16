@@ -1,0 +1,48 @@
+<UserControl x:Class="DepthControl.Desktop.DepthMonitorPanel" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="clr-namespace:DepthControl.Desktop">
+  <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="0,14,0,0">
+    <Border Style="{StaticResource Card}"><StackPanel>
+      <TextBlock Text="CANBoard 电压监测" FontSize="21" FontWeight="Bold" />
+      <TextBlock x:Name="SessionText" Text="连接 CAN 后自动接收，CANBoard 使用 500 kbit/s。" Foreground="#587269" TextWrapping="Wrap" Margin="0,7,0,10" />
+      <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="1.05*" /><ColumnDefinition /></Grid.ColumnDefinitions>
+      <DataGrid x:Name="NodeGrid" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" SelectionUnit="FullRow" RowHeight="34" ColumnHeaderHeight="40" FontSize="14" SelectionChanged="Node_Changed">
+        <DataGrid.RowStyle><Style TargetType="DataGridRow"><Setter Property="ToolTip" Value="{Binding HoverText}" /></Style></DataGrid.RowStyle>
+        <DataGrid.Columns>
+          <DataGridTextColumn Header="节点" Binding="{Binding ShortLabel}" Width="78" />
+          <DataGridTextColumn Header="基址" Binding="{Binding Address}" Width="66" />
+          <DataGridTextColumn Header="状态" Binding="{Binding OnlineText}" Width="70" />
+          <DataGridTextColumn Header="最近10 ms / mV" Binding="{Binding LatestText}" Width="*" MinWidth="112" />
+          <DataGridTextColumn Header="周期平均 / mV" Binding="{Binding MeanText}" Width="*" MinWidth="108" />
+        </DataGrid.Columns>
+      </DataGrid>
+      <StackPanel Grid.Column="1" Margin="20,0,0,0">
+        <TextBlock x:Name="SelectedTitle" Text="1 号检测节点 · 最近 60 秒" FontSize="18" FontWeight="Bold" TextWrapping="Wrap" />
+        <WrapPanel Margin="0,8,0,0"><TextBlock Text="━ 最近10 ms" Foreground="#087D67" Margin="0,0,26,0" /><TextBlock Text="━ 周期平均" Foreground="#C27818" /><TextBlock Text="电压 / mV" Foreground="#587269" Margin="26,0,0,0" /></WrapPanel>
+        <local:VoltageChart x:Name="Chart" Height="205" Margin="0,6,0,0" />
+        <TextBlock x:Name="NodeDetails" Text="等待 INFO 与 STATUS…" FontSize="14" TextWrapping="Wrap" Foreground="#587269" Margin="0,8,0,0" />
+      </StackPanel></Grid>
+      <TextBlock Text="显示传感器端子电压，不换算播种深度。电压未变化仍会更新时间；— 表示尚无有效数据。断线、无效及丢帧处曲线断开。" Foreground="#587269" Margin="0,9,0,0" TextWrapping="Wrap" />
+    </StackPanel></Border>
+    <Border x:Name="ConfigurationCard" Style="{StaticResource Card}"><StackPanel>
+      <TextBlock Text="节点参数" FontSize="20" FontWeight="Bold" />
+      <WrapPanel Margin="0,8,0,6"><Button x:Name="ReadButton" Content="读取所选节点" Click="Read_Click" /><Button x:Name="WriteButton" Content="写入变化并回读" Click="Write_Click" /><Button x:Name="BurnButton" Content="保存到节点 Flash" Click="Burn_Click" Style="{StaticResource Secondary}" /></WrapPanel>
+      <TextBlock x:Name="ParametersText" Text="先读取节点实际参数，再修改。写入只改变节点 RAM；Flash 保存需单独点击。" TextWrapping="Wrap" Foreground="#587269" Margin="0,4,0,10" />
+      <Grid x:Name="Editors"><Grid.ColumnDefinitions><ColumnDefinition Width="180" /><ColumnDefinition Width="150" /><ColumnDefinition Width="180" /><ColumnDefinition Width="150" /><ColumnDefinition /></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition /><RowDefinition /><RowDefinition /><RowDefinition /></Grid.RowDefinitions>
+        <TextBlock Text="上报周期 ms" /><TextBox x:Name="ReportBox" Grid.Column="1" />
+        <TextBlock Grid.Column="2" Text="增益微调 0.9–1.1" Margin="18,0,0,0" /><TextBox x:Name="GainBox" Grid.Column="3" />
+        <TextBlock Grid.Row="1" Text="低电压止点 mV" /><TextBox x:Name="StopLowBox" Grid.Row="1" Grid.Column="1" />
+        <TextBlock Grid.Row="1" Grid.Column="2" Text="高电压止点 mV" Margin="18,0,0,0" /><TextBox x:Name="StopHighBox" Grid.Row="1" Grid.Column="3" />
+        <TextBlock Grid.Row="2" Text="故障低阈值 mV" /><TextBox x:Name="FaultLowBox" Grid.Row="2" Grid.Column="1" />
+        <TextBlock Grid.Row="2" Grid.Column="2" Text="故障高阈值 mV" Margin="18,0,0,0" /><TextBox x:Name="FaultHighBox" Grid.Row="2" Grid.Column="3" />
+        <TextBlock Grid.Row="3" Text="偏移微调 mV" /><TextBox x:Name="OffsetBox" Grid.Row="3" Grid.Column="1" />
+        <TextBlock Grid.Row="3" Grid.Column="2" Grid.ColumnSpan="3" Text="止点 0 表示关闭；止点按电压方向定义。" Foreground="#587269" Margin="18,0,0,0" />
+      </Grid>
+      <TextBlock x:Name="FilterText" Text="滤波参数：未读取。当前固件为固定直出，滤波参数只读。" Foreground="#587269" TextWrapping="Wrap" Margin="0,12,0,0" />
+      <TextBlock x:Name="OperationText" Text="尚未执行配置操作。" TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,12,0,0" />
+    </StackPanel></Border>
+    <Border Style="{StaticResource Card}"><StackPanel>
+      <TextBlock Text="出厂节点配号" FontSize="20" FontWeight="Bold" />
+      <TextBlock Text="源地址固定为 0x6C0。每次仅接入一块未配号板；先选定目标行，配号后会回读、保存 Flash 并等待 INFO 确认。" TextWrapping="Wrap" Foreground="#587269" Margin="0,8,0,8" />
+      <WrapPanel><TextBlock Text="分配到" /><ComboBox x:Name="TargetRowBox" Width="180" SelectedIndex="0" /><CheckBox x:Name="UniqueBoardBox" Content="确认仅有一块出厂地址板，目标行未占用" Checked="ProvisionChanged" Unchecked="ProvisionChanged" /><Button x:Name="ProvisionButton" Content="配号并保存" Click="Provision_Click" /></WrapPanel>
+    </StackPanel></Border>
+  </StackPanel></ScrollViewer>
+</UserControl>

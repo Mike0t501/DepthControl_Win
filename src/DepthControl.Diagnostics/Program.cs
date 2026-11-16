@@ -6,7 +6,7 @@ using DepthControl.Core;
 
 namespace DepthControl.Diagnostics;
 
-/// <summary>Read-only hardware check: this executable contains no transport Send call.</summary>
+/// <summary>Passive CAN listener and CANBoard-only diagnostics. Never starts a servo controller.</summary>
 internal static class Program
 {
     private sealed record FrameExample(double ElapsedMs, string Id, int Dlc, string Data, bool Extended, bool Remote);
@@ -18,9 +18,11 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "depth-probe") return await DepthNodeProbe.RunAsync(args[1..]);
         if (args.Length is < 1 or > 5 || args[0] != "listen")
         {
             Console.Error.WriteLine("Usage: DepthControl.Diagnostics listen [seconds=3] [deviceIndex=0] [channel=0] [bitrate=500000]");
+            Console.Error.WriteLine("       DepthControl.Diagnostics depth-probe [seconds=10] [deviceIndex=0] [channel=0] [--verify-config]");
             return 1;
         }
         int seconds, device, channel, bitrate;

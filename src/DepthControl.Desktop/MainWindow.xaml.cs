@@ -19,6 +19,8 @@ public partial class MainWindow : Window
     private readonly SettingsStore _store = new(ProfileDirectory());
     private AppSettings _settings;
     private ServoController? _controller;
+    private DepthNodeService? _depthMonitorService;
+    private ICanTransport? _canTransport;
     private readonly ConcurrentQueue<string> _pendingLogs = new();
     private readonly Queue<string> _logs = new();
     private readonly DispatcherTimer _logTimer;
@@ -45,6 +47,7 @@ public partial class MainWindow : Window
         catch (Exception ex) { _settings = new(); warning = ex.Message; }
         InitializeComponent();
         DataContext = this;
+        InitializeCanLogging();
         foreach (var cal in _settings.Motors) Motors.Add(new(cal));
         CalibrationMotorBox.ItemsSource = Enumerable.Range(1, 8).Select(i => $"{i} 号伺服").ToList();
         CalibrationMotorBox.SelectedIndex = 0;
@@ -74,7 +77,7 @@ public partial class MainWindow : Window
     {
         try { await action(); if (success != null) Status(success); }
         catch (OperationCanceledException) { Status("操作已取消。"); }
-        catch (Exception ex) { Status("操作未完成：" + ex.Message); _pendingLogs.Enqueue($"{DateTimeOffset.Now:HH:mm:ss.fff} ERROR {ex.Message}"); }
+        catch (Exception ex) { Status("操作未完成：" + ex.Message); EnqueueDisplayLog($"{DateTimeOffset.Now:HH:mm:ss.fff} ERROR {ex.Message}"); }
         finally { UpdateControls(); }
     }
     private ServoController Controller => _controller is { IsConnected: true } ? _controller : throw new InvalidOperationException("请先连接 CAN 设备。");
@@ -127,10 +130,18 @@ public partial class MainWindow : Window
         CommitSettings(); _connecting = true; UpdateControls();
         try
         {
+            StopDepthMonitor();
             if (_controller != null) { await _controller.DisposeAsync(); _controller = null; }
             ICanTransport transport = BackendBox.SelectedIndex == 1 ? new SimulatedCanTransport() : new GcanTransport();
+            AttachTrafficSource(transport);
+            _canTransport = transport;
             var controller = new ServoController(transport, _settings);
             _controller = controller;
+            var depthMonitor = new DepthNodeService(transport);
+            _depthMonitorService = depthMonitor;
+            depthMonitor.Log += QueueBusinessLog;
+            depthMonitor.StartSession(_settings.Bitrate);
+            DepthMonitor.Attach(depthMonitor, _settings.Bitrate);
             controller.StateChanged += snapshot => Dispatcher.BeginInvoke(() =>
             {
                 if (_controller != controller) return;
@@ -138,11 +149,11 @@ public partial class MainWindow : Window
                 if (snapshot.MotorIndex == CalibrationIndex) UpdateCalibrationLive();
                 UpdateControls();
             });
-            controller.Log += entry => _pendingLogs.Enqueue($"{entry.Time:HH:mm:ss.fff} {entry.Direction,-3} {entry.Id:X3} [{entry.Data.Length}] {Convert.ToHexString(entry.Data)} {entry.Message}");
+            controller.Log += QueueBusinessLog;
             controller.Error += text => Dispatcher.BeginInvoke(() =>
             {
                 if (_controller != controller) return;
-                Status(text); _pendingLogs.Enqueue($"{DateTimeOffset.Now:HH:mm:ss.fff} ERROR {text}");
+                Status(text); EnqueueDisplayLog($"{DateTimeOffset.Now:HH:mm:ss.fff} ERROR {text}");
                 if (!controller.MasterEnabled) { CancelPendingMotion(); SyncMaster(false); }
                 if (!controller.IsConnected) { _calibrating = false; _jogHeld = false; }
                 UpdateControls();
@@ -150,15 +161,23 @@ public partial class MainWindow : Window
             await controller.StartAsync(new(_settings.DeviceIndex, _settings.Channel, _settings.Bitrate));
             Status(transport is GcanTransport gcan ? "已连接 · " + gcan.BoardDescription : "模拟设备已连接 · 不会向真实 CAN 总线发送报文。");
         }
-        catch { if (_controller != null) { await _controller.DisposeAsync(); _controller = null; } throw; }
+        catch { StopDepthMonitor(); if (_controller != null) { await _controller.DisposeAsync(); _controller = null; } DetachTrafficSource(); throw; }
         finally { _connecting = false; }
     });
     private async void Disconnect_Click(object sender, RoutedEventArgs e) => await Run(async () =>
     {
         CancelPendingMotion();
+        StopDepthMonitor();
         try { if (_controller != null) await _controller.DisconnectAsync(); }
         finally { _calibrating = false; _jogHeld = false; SyncMaster(false); }
     }, "设备已断开；重新连接后需要手动开启控制并下发。");
+    private void StopDepthMonitor()
+    {
+        _depthMonitorService?.Dispose();
+        _depthMonitorService = null;
+        _canTransport = null;
+        DepthMonitor.Attach(null);
+    }
     private async void Master_Changed(object sender, RoutedEventArgs e)
     {
         if (_loading || _syncMaster || _controller == null) return;
@@ -387,7 +406,7 @@ public partial class MainWindow : Window
     private async void MainTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_loading || e.Source != MainTabs) return;
-        if (MainTabs.SelectedIndex == 3) { FlushLogs(); LogBox.Text = string.Join(Environment.NewLine, _logs); LogBox.ScrollToEnd(); }
+        if (MainTabs.SelectedIndex == 3) FlushLogs();
         if (MainTabs.SelectedIndex == 1 || !_calibrating) return;
         await Run(EndCalibration);
     }
@@ -425,10 +444,11 @@ public partial class MainWindow : Window
     });
     private void FlushLogs()
     {
-        var changed = false;
-        while (_pendingLogs.TryDequeue(out var line)) { _logs.Enqueue(line); changed = true; }
+        DepthMonitor.Refresh();
+        while (_pendingLogs.TryDequeue(out var line)) _logs.Enqueue(line);
         while (_logs.Count > 2000) _logs.Dequeue();
-        if (changed && MainTabs.SelectedIndex == 3) { LogBox.Text = string.Join(Environment.NewLine, _logs); LogBox.ScrollToEnd(); }
+        RefreshRecordingBanner();
+        RefreshLogView();
     }
     private void SaveLog_Click(object sender, RoutedEventArgs e) => _ = Run(() =>
     {
@@ -441,8 +461,16 @@ public partial class MainWindow : Window
     {
         if (_allowClose) return;
         e.Cancel = true; if (_closing) return; _closing = true; CancelPendingMotion(); IsEnabled = false;
-        try { if (_controller != null) await _controller.DisposeAsync(); }
+        try { StopDepthMonitor(); if (_controller != null) await _controller.DisposeAsync(); }
         catch (Exception ex) { MessageBox.Show(this, "停机未能确认：" + ex.Message + "\n请在设备侧确认机构已停止。", "连接异常", MessageBoxButton.OK, MessageBoxImage.Warning); }
-        finally { _logTimer.Stop(); _allowClose = true; _ = Dispatcher.BeginInvoke(Close); }
+        finally
+        {
+            DetachTrafficSource();
+            await _fileRecorder.StopAsync();
+            if (_fileRecorder.Snapshot.State == CanRecordingState.Faulted)
+                MessageBox.Show(this, "CAN 记录文件不完整：" + _fileRecorder.Snapshot.Error + "\n" + _fileRecorder.Snapshot.FilePath,
+                    "文件记录异常", MessageBoxButton.OK, MessageBoxImage.Warning);
+            _logTimer.Stop(); _allowClose = true; _ = Dispatcher.BeginInvoke(Close);
+        }
     }
 }

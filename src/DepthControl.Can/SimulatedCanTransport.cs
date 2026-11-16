@@ -4,8 +4,8 @@ using DepthControl.Core;
 
 namespace DepthControl.Can;
 
-/// <summary>Offline servo bench. Never opens a native adapter or emits physical CAN traffic.</summary>
-public sealed class SimulatedCanTransport : ICanTransport
+/// <summary>Offline servo and voltage-node bench. Never opens a native adapter or emits physical CAN traffic.</summary>
+public sealed partial class SimulatedCanTransport : ICanTransport, ICanTrafficSource
 {
     private sealed class Node(int id)
     {
@@ -36,21 +36,38 @@ public sealed class SimulatedCanTransport : ICanTransport
     private Task? worker;
     private volatile bool connected;
     private bool listenOnly;
+    private CanConnectionOptions connectionOptions = new();
+    private bool trafficSessionOpened;
     public bool IsConnected => connected;
-    public string BoardDescription => "离线模拟 · 8 路播深伺服";
+    public string BoardDescription => "离线模拟 · 8 路播深伺服与电压监测";
     public double SimulationSpeedFactor { get; set; } = 1;
     public ConcurrentQueue<CanFrame> SentFrames { get; } = new();
     public event Action<CanFrame>? FrameReceived;
     public event Action<string>? Faulted;
+    public event Action<CanTrafficEntry>? TrafficObserved;
 
     public async Task ConnectAsync(CanConnectionOptions options, CancellationToken cancellationToken = default)
+    {
+        try { await ConnectCoreAsync(options, cancellationToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            CanTraffic.Publish(TrafficObserved, CanTrafficKind.Fault, "Simulation", options ?? connectionOptions,
+                message: "连接失败：" + ex.Message);
+            throw;
+        }
+    }
+
+    private async Task ConnectCoreAsync(CanConnectionOptions options, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
         cancellationToken.ThrowIfCancellationRequested();
         if (connected) throw new InvalidOperationException("模拟设备已连接。");
         await DisconnectAsync(cancellationToken).ConfigureAwait(false);
+        var startupFrames = new List<CanFrame>();
         lock (sync)
         {
+            connectionOptions = options;
             listenOnly = options.ListenOnly;
             foreach (var node in nodes.Values)
             {
@@ -64,13 +81,29 @@ public sealed class SimulatedCanTransport : ICanTransport
                 node.HeartbeatAt = 0;
                 Array.Clear(node.PdoAt);
             }
+            ResetDepthSession(Environment.TickCount64, startupFrames);
             connected = true;
+            trafficSessionOpened = true;
+            Observe(CanTrafficKind.Connected);
             cancellation = new CancellationTokenSource();
             worker = RunAsync(cancellation.Token);
         }
+        foreach (var frame in startupFrames) Emit(frame);
     }
 
     public Task SendAsync(CanFrame frame, CancellationToken cancellationToken = default)
+    {
+        var accepted = false;
+        try { return SendCore(frame, cancellationToken, ref accepted); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            if (!accepted) Observe(CanTrafficKind.TxFailed, frame?.Data is null ? null : frame, ex.Message);
+            throw;
+        }
+    }
+
+    private Task SendCore(CanFrame frame, CancellationToken cancellationToken, ref bool accepted)
     {
         cancellationToken.ThrowIfCancellationRequested();
         GcanTransport.ValidateFrame(frame);
@@ -80,6 +113,8 @@ public sealed class SimulatedCanTransport : ICanTransport
             if (!connected) throw new IOException("模拟 CAN 设备未连接。");
             if (listenOnly) throw new InvalidOperationException("只听模式禁止发送报文。");
             SentFrames.Enqueue(frame with { Data = (byte[])frame.Data.Clone(), TimestampMs = Environment.TickCount64 });
+            accepted = true;
+            Observe(CanTrafficKind.Tx, frame);
             if (frame.Extended || frame.Remote) return Task.CompletedTask;
             if (frame.Id == 0 && frame.Data.Length >= 2)
             {
@@ -104,6 +139,7 @@ public sealed class SimulatedCanTransport : ICanTransport
                 var node = nodes[(int)frame.Id - 0x600];
                 if (node.Online && node.Nmt != 4) ProcessSdo(node, frame.Data, responses);
             }
+            else if (frame.Data.Length == 8) ProcessDepthRequest(frame, responses);
         }
         foreach (var response in responses) Emit(response);
         return Task.CompletedTask;
@@ -196,7 +232,7 @@ public sealed class SimulatedCanTransport : ICanTransport
 
     private async Task RunAsync(CancellationToken token)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
         var previous = Environment.TickCount64;
         try
         {
@@ -230,11 +266,19 @@ public sealed class SimulatedCanTransport : ICanTransport
                             frames.Add(new CanFrame((uint)(0x180 + pdo * 0x100 + node.Id), payload));
                         }
                     }
+                    AdvanceDepthNodes(now, frames);
                 }
                 foreach (var frame in frames) { if (!connected) return; Emit(frame); }
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            connected = false;
+            var failure = "模拟 CAN 接收中断：" + ex.Message;
+            Observe(CanTrafficKind.Fault, message: failure);
+            Faulted?.Invoke(failure);
+        }
     }
 
     private static void AdvanceMotion(Node node, double dt)
@@ -260,7 +304,15 @@ public sealed class SimulatedCanTransport : ICanTransport
         else node.Position = Math.Clamp(node.Position + step, int.MinValue, int.MaxValue);
     }
 
-    private void Emit(CanFrame frame) => FrameReceived?.Invoke(frame with { TimestampMs = Environment.TickCount64 });
+    private void Emit(CanFrame frame)
+    {
+        var received = frame with { TimestampMs = Environment.TickCount64 };
+        Observe(CanTrafficKind.Rx, received);
+        FrameReceived?.Invoke(received);
+    }
+
+    private void Observe(CanTrafficKind kind, CanFrame? frame = null, string message = "") =>
+        CanTraffic.Publish(TrafficObserved, kind, "Simulation", connectionOptions, frame, message: message);
 
     public int ReadNodePosition(int nodeId) { lock (sync) return (int)nodes[nodeId].Position; }
     public void SetNodeOnline(int nodeId, bool online) { lock (sync) nodes[nodeId].Online = online; }
@@ -277,6 +329,7 @@ public sealed class SimulatedCanTransport : ICanTransport
     {
         connected = false;
         cancellation?.Cancel();
+        Observe(CanTrafficKind.Fault, message: reason);
         Faulted?.Invoke(reason);
     }
 
@@ -294,6 +347,11 @@ public sealed class SimulatedCanTransport : ICanTransport
         {
             cancellation?.Dispose(); cancellation = null; worker = null;
             foreach (var node in nodes.Values) { node.Control = 0; node.DriveEnabled = false; node.Velocity = 0; node.TargetVelocity = 0; node.PositionActive = false; }
+            if (trafficSessionOpened)
+            {
+                trafficSessionOpened = false;
+                Observe(CanTrafficKind.Disconnected);
+            }
         }
     }
     public async ValueTask DisposeAsync() => await DisconnectAsync().ConfigureAwait(false);

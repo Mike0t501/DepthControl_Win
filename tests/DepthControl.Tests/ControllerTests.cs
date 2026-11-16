@@ -41,8 +41,28 @@ public sealed class ControllerTests
         await Task.Delay(550);
         Assert.Equal(2, transport.Writes().Count(f => ProtocolTests.Index(f.Frame) == 0x607A));
         for (var i = 1; i < writes.Count; i++)
-            Assert.True(writes[i].AtMs - writes[i - 1].AtMs >= 18, "SDO requests must be spaced by at least 20 ms (clock tolerance 2 ms)");
+            Assert.True(writes[i].AtMs - writes[i - 1].AtMs >= 18,
+                $"SDO gap {writes[i].AtMs - writes[i - 1].AtMs}ms between write {i - 1} (0x{ProtocolTests.Index(writes[i - 1].Frame):X4}) " +
+                $"and {i} (0x{ProtocolTests.Index(writes[i].Frame):X4}); expected at least 20ms (clock tolerance 2ms)");
         Assert.Contains(writes, f => ProtocolTests.Index(f.Frame) == 0x6040 && ProtocolTests.Value(f.Frame) == 0x003F);
+    }
+
+    [Fact]
+    public async Task DelayedTransportDispatchDoesNotConsumeTheFollowingSdoGap()
+    {
+        var transport = new TestTransport();
+        await using var controller = new ServoController(transport, Settings());
+        await controller.StartAsync(new());
+        await WaitUntilAsync(() => controller.Snapshots[0].Position.HasValue);
+        await controller.SetMasterEnabledAsync(true);
+        // Model another user of the shared USB-CAN SDK gate delaying the first mode write.
+        transport.DelayWriteIndex = 0x6060;
+        await controller.MoveDepthAsync(0, 120);
+        var writes = transport.Writes();
+        Assert.Equal(0x6060, ProtocolTests.Index(writes[0].Frame));
+        Assert.Equal(0x6040, ProtocolTests.Index(writes[1].Frame));
+        var gap = writes[1].AtMs - writes[0].AtMs;
+        Assert.True(gap >= 18, $"Actual transport dispatches were only {gap}ms apart after a delayed send");
     }
 
     [Fact]
@@ -491,6 +511,7 @@ public sealed class ControllerTests
         public bool FailControlWrites { get; set; }
         public bool EmitPositionOnWrite { get; init; }
         public bool DelayZeroVelocityAck { get; set; }
+        public ushort? DelayWriteIndex { get; set; }
         public int? ZeroVelocityReadbackOverride { get; set; }
         public byte? ModeReadbackOverride { get; set; }
         private readonly ConcurrentDictionary<int, uint> targetVelocities = new();
@@ -503,18 +524,21 @@ public sealed class ControllerTests
         public event Action<string>? Faulted;
         public Task ConnectAsync(CanConnectionOptions options, CancellationToken cancellationToken = default)
         { IsConnected = true; return Task.CompletedTask; }
-        public Task SendAsync(CanFrame frame, CancellationToken cancellationToken = default)
+        public async Task SendAsync(CanFrame frame, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!IsConnected) throw new InvalidOperationException("disconnected");
+            if (frame.Id is >= 0x601 and <= 0x67F && frame.Data.Length == 8 && frame.Data[0] != 0x40
+                && ProtocolTests.Index(frame) == DelayWriteIndex)
+                await Task.Delay(40, cancellationToken);
             Frames.Enqueue((frame, Environment.TickCount64));
             if (Respond && frame.Id is >= 0x601 and <= 0x67F && frame.Data.Length == 8)
             {
                 var index = ProtocolTests.Index(frame);
                 if (FailControlWrites && index == 0x6040 && frame.Data[0] != 0x40)
                     throw new IOException("simulated transmit failure");
-                if (IgnoreNodeId == (int)frame.Id - 0x600) return Task.CompletedTask;
-                if (index == HoldIndex || index == 0x6084) return Task.CompletedTask;
+                if (IgnoreNodeId == (int)frame.Id - 0x600) return;
+                if (index == HoldIndex || index == 0x6084) return;
                 var data = new byte[8];
                 var read = frame.Data[0] == 0x40;
                 var node = (int)frame.Id - 0x600;
@@ -547,7 +571,6 @@ public sealed class ControllerTests
                     FrameReceived?.Invoke(new CanFrame(frame.Id - 0x480, pdo));
                 }
             }
-            return Task.CompletedTask;
         }
         public List<(CanFrame Frame, long AtMs)> Writes() => Frames.Where(f => f.Frame.Id is >= 0x601 and <= 0x67F
             && f.Frame.Data.Length == 8 && f.Frame.Data[0] != 0x40).ToList();

@@ -590,17 +590,25 @@ public sealed class ServoController : IAsyncDisposable
 
     private async Task WaitSendGapAsync(CancellationToken token)
     {
-        var remaining = 20 - (Environment.TickCount64 - _lastSendMs);
-        if (remaining > 0) await Task.Delay((int)remaining, token).ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
+        // Windows timer completion and TickCount64 can advance in different-sized ticks.
+        // Recheck elapsed time instead of treating one completed delay as the send deadline.
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var remaining = 20 - (Environment.TickCount64 - _lastSendMs);
+            if (remaining <= 0) return;
+            await Task.Delay((int)remaining, token).ConfigureAwait(false);
+        }
     }
 
     private async Task TransmitAsync(CanFrame frame, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        _lastSendMs = Environment.TickCount64;
         Interlocked.Increment(ref _transmitCount);
-        await _transport.SendAsync(frame, token).ConfigureAwait(false);
+        // A shared USB-CAN transport may wait for its SDK gate before it dispatches this frame.
+        // Start the next frame's gap after that wait; failed/uncertain sends also retain the gap.
+        try { await _transport.SendAsync(frame, token).ConfigureAwait(false); }
+        finally { _lastSendMs = Environment.TickCount64; }
         Publish(Log, new CanLogEntry(DateTimeOffset.Now, "TX", frame.Id, frame.Data.ToArray()));
     }
 
