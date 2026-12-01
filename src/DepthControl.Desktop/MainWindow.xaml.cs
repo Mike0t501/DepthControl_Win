@@ -16,6 +16,8 @@ namespace DepthControl.Desktop;
 
 public partial class MainWindow : Window
 {
+    private const int DepthNodeId = 11;
+    private static readonly string AppVersion = typeof(MainWindow).Assembly.GetName().Version!.ToString(3);
     private readonly SettingsStore _store = new(ProfileDirectory());
     private AppSettings _settings;
     private ServoController? _controller;
@@ -26,13 +28,13 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _logTimer;
     private bool _loading = true, _connecting, _calibrating, _jogHeld, _closing, _allowClose, _syncMaster;
     private CancellationTokenSource? _jogStartCancellation;
-    private CancellationTokenSource? _batchCancellation;
-    private bool _sendingBatch;
+    private bool _sendingDepthTarget;
     private ServoCalibration? _draft;
     private (double A, double B, double R2, double Residual)? _fit;
     public ObservableCollection<MotorRow> Motors { get; } = [];
     public ObservableCollection<CalibrationInput> CalibrationInputs { get; } = [];
-    private int CalibrationIndex => Math.Max(0, CalibrationMotorBox.SelectedIndex);
+    public MotorRow? DepthMotor { get; private set; }
+    private int CalibrationIndex => DepthMotor?.Index ?? throw new InvalidOperationException("请先在参数设置中配置节点 11。");
     private static string? ProfileDirectory()
     {
         var args = Environment.GetCommandLineArgs();
@@ -45,12 +47,16 @@ public partial class MainWindow : Window
         string? warning = null;
         try { _settings = _store.Load(); }
         catch (Exception ex) { _settings = new(); warning = ex.Message; }
+        _settings = _settings with
+        {
+            Motors = _settings.Motors.Select(motor => motor.NodeId == DepthNodeId ? motor : motor with { Enabled = false }).ToList()
+        };
         InitializeComponent();
+        Title = $"{Title} v{AppVersion}";
         DataContext = this;
         InitializeCanLogging();
         foreach (var cal in _settings.Motors) Motors.Add(new(cal));
-        CalibrationMotorBox.ItemsSource = Enumerable.Range(1, 8).Select(i => $"{i} 号伺服").ToList();
-        CalibrationMotorBox.SelectedIndex = 0;
+        BindDepthMotor();
         DeviceIndexBox.Text = _settings.DeviceIndex.ToString();
         ChannelBox.SelectedIndex = (int)_settings.Channel;
         foreach (ComboBoxItem item in BitrateBox.Items) if (item.Tag?.ToString() == _settings.Bitrate.ToString()) BitrateBox.SelectedItem = item;
@@ -60,6 +66,7 @@ public partial class MainWindow : Window
         if (Environment.GetCommandLineArgs().Contains("--simulate")) BackendBox.SelectedIndex = 1;
         _loading = false;
         LoadCalibration();
+        InitializeDepthTrial();
         UpdateControls();
         _logTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(250), DispatcherPriority.Background, (_, _) => FlushLogs(), Dispatcher);
         _logTimer.Start();
@@ -93,8 +100,16 @@ public partial class MainWindow : Window
     }
     private void CommitSettings()
     {
-        MotorGrid.CommitEdit(); MotorGrid.CommitEdit(DataGridEditingUnit.Row, true);
-        var motors = Motors.Select(r => _settings.Motors[r.Index] with { NodeId = r.NodeId, Enabled = r.Enabled, Label = r.Label.Trim() }).ToList();
+        var motors = Motors.Select(row =>
+        {
+            var saved = _settings.Motors[row.Index];
+            return saved with
+            {
+                NodeId = row.NodeId,
+                Enabled = row.NodeId == DepthNodeId && (saved.NodeId != DepthNodeId || row.Enabled),
+                Label = row.Label.Trim()
+            };
+        }).ToList();
         if (motors.Any(m => m.NodeId is < 1 or > 127)) throw new ArgumentException("节点地址必须在1–127之间。");
         if (motors.Select(m => m.NodeId).Distinct().Count() != 8) throw new ArgumentException("各路节点地址不能重复。");
         var trigger = (PositionTriggerMode)TriggerBox.SelectedIndex;
@@ -107,10 +122,27 @@ public partial class MainWindow : Window
             Acceleration = ReadInt(AccelerationBox, "加速度", 1000, 60000), TriggerMode = trigger, Motors = motors
         };
         if (next with { Motors = _settings.Motors } == _settings && next.Motors.SequenceEqual(_settings.Motors)) return;
-        _controller?.UpdateSettings(next);
+        _controller?.UpdateSettings(ControllerSettings(next));
         try { _store.Save(next); }
-        catch { _controller?.UpdateSettings(_settings); throw; }
+        catch { _controller?.UpdateSettings(ControllerSettings(_settings)); throw; }
         _settings = next;
+        var previousMotor = DepthMotor;
+        BindDepthMotor();
+        if (previousMotor != DepthMotor) LoadCalibration();
+    }
+    private static AppSettings ControllerSettings(AppSettings settings) => settings with
+    {
+        Motors = settings.Motors.Where(motor => motor.NodeId == DepthNodeId).ToList()
+    };
+
+    private void BindDepthMotor()
+    {
+        var calibration = _settings.Motors.FirstOrDefault(motor => motor.NodeId == DepthNodeId);
+        foreach (var row in Motors) row.Enabled = _settings.Motors[row.Index].Enabled;
+        DepthMotor = calibration is null ? null : Motors[calibration.MotorIndex];
+        if (DepthMotor is { Snapshot.NodeId: not DepthNodeId })
+            DepthMotor.Update(new ServoSnapshot(DepthMotor.Index, DepthNodeId));
+        DepthUnitPanel.DataContext = DepthNodeEnabledBox.DataContext = DepthMotor;
     }
     private void SyncMaster(bool enabled)
     {
@@ -120,13 +152,12 @@ public partial class MainWindow : Window
     }
     private void CancelPendingMotion()
     {
-        _batchCancellation?.Cancel();
         _jogStartCancellation?.Cancel();
     }
 
     private async void Connect_Click(object sender, RoutedEventArgs e) => await Run(async () =>
     {
-        if (_connecting || _controller?.IsConnected == true) return;
+        if (_connecting || IsDepthTrialRunning || _controller?.IsConnected == true) return;
         CommitSettings(); _connecting = true; UpdateControls();
         try
         {
@@ -135,7 +166,7 @@ public partial class MainWindow : Window
             ICanTransport transport = BackendBox.SelectedIndex == 1 ? new SimulatedCanTransport() : new GcanTransport();
             AttachTrafficSource(transport);
             _canTransport = transport;
-            var controller = new ServoController(transport, _settings);
+            var controller = new ServoController(transport, ControllerSettings(_settings));
             _controller = controller;
             var depthMonitor = new DepthNodeService(transport);
             _depthMonitorService = depthMonitor;
@@ -167,9 +198,13 @@ public partial class MainWindow : Window
     private async void Disconnect_Click(object sender, RoutedEventArgs e) => await Run(async () =>
     {
         CancelPendingMotion();
-        StopDepthMonitor();
-        try { if (_controller != null) await _controller.DisconnectAsync(); }
-        finally { _calibrating = false; _jogHeld = false; SyncMaster(false); }
+        try { await StopDepthTrialAsync(); }
+        finally
+        {
+            StopDepthMonitor();
+            try { if (_controller != null) await _controller.DisconnectAsync(); }
+            finally { _calibrating = false; _jogHeld = false; SyncMaster(false); }
+        }
     }, "设备已断开；重新连接后需要手动开启控制并下发。");
     private void StopDepthMonitor()
     {
@@ -189,75 +224,85 @@ public partial class MainWindow : Window
     private async void StopAll_Click(object sender, RoutedEventArgs e) => await Run(async () =>
     {
         CancelPendingMotion();
+        CancelDepthTrial();
         var couldSend = _controller?.IsConnected == true;
         try { if (_controller != null) await _controller.StopAllAsync(); }
         finally { _jogStartCancellation?.Cancel(); _jogHeld = false; _calibrating = false; SyncMaster(false); }
         Status(couldSend ? "已发送停止帧，总开关关闭；请观察设备确认停止。" : "当前未连接，无法发送停止帧；请在设备侧确认机构已停止。");
     });
-    private void FillAll_Click(object sender, RoutedEventArgs e) => _ = Run(() =>
-    {
-        var value = ReadDepth(GlobalTargetBox.Text).ToString("0.###", CultureInfo.CurrentCulture);
-        foreach (var row in Motors.Where(r => r.Enabled)) row.TargetText = value;
-        return Task.CompletedTask;
-    }, "已填入启用行的待下发目标，尚未发送。");
     private async void SendRow_Click(object sender, RoutedEventArgs e) => await Run(async () =>
     {
-        if (_sendingBatch) throw new InvalidOperationException("正在批量下发，请等待完成或全部停止。");
-        CommitSettings(); var index = (int)((Button)sender).Tag; await Controller.MoveDepthAsync(index, ReadDepth(Motors[index].TargetText));
-    });
-    private async void SendAll_Click(object sender, RoutedEventArgs e) => await Run(async () =>
-    {
-        if (_sendingBatch) throw new InvalidOperationException("已有一批目标正在下发。");
-        CommitSettings(); var controller = Controller;
-        if (!controller.MasterEnabled) throw new InvalidOperationException("请先开启控制总开关。");
-        var targets = Motors.Where(r => r.Enabled).Select(r => (r.Index, Depth: ReadDepth(r.TargetText))).ToList();
-        if (targets.Count == 0) throw new InvalidOperationException("没有启用的电机。");
-        var failures = new List<string>();
-        using var batch = new CancellationTokenSource();
-        _batchCancellation = batch; _sendingBatch = true; UpdateControls();
+        if (_sendingDepthTarget) return;
+        if (IsDepthTrialRunning) throw new InvalidOperationException("请先结束播深性能测试。");
+        CommitSettings();
+        var motor = DepthMotor ?? throw new InvalidOperationException("请先在参数设置中配置节点 11。");
+        var controller = Controller;
+        _sendingDepthTarget = true;
+        UpdateControls();
         try
         {
-            foreach (var target in targets)
-            {
-                batch.Token.ThrowIfCancellationRequested();
-                if (!controller.MasterEnabled) break;
-                try { await controller.MoveDepthAsync(target.Index, target.Depth, batch.Token); }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex)
-                {
-                    failures.Add($"{target.Index + 1}号：{ex.Message}");
-                    if (!controller.MasterEnabled) break;
-                }
-            }
-            Status(failures.Count == 0 ? "全部目标已提交，请查看各路到位反馈。" : "部分电机未下发：" + string.Join("；", failures));
+            var depth = ReadDepth(motor.TargetText);
+            await controller.MoveDepthAsync(motor.Index, depth);
         }
-        finally { if (ReferenceEquals(_batchCancellation, batch)) _batchCancellation = null; _sendingBatch = false; }
+        finally { _sendingDepthTarget = false; }
     });
     private void UpdateControls()
     {
         if (ConnectButton == null) return;
         var connected = _controller?.IsConnected == true;
         var stopping = _controller?.IsStopping == true;
-        if (connected && _controller != null) { _calibrating = _controller.CalibrationMotorIndex == CalibrationIndex; SyncMaster(_controller.MasterEnabled); }
-        else _calibrating = false;
-        ConnectButton.IsEnabled = !connected && !_connecting; DisconnectButton.IsEnabled = connected && !_connecting;
+        var available = connected && !stopping && !IsDepthTrialRunning && DepthMotor?.Enabled == true;
+        _calibrating = connected && DepthMotor is { } motor && _controller?.CalibrationMotorIndex == motor.Index;
+        var masterEnabled = connected && _controller?.MasterEnabled == true;
+        SyncMaster(masterEnabled);
+        ConnectButton.IsEnabled = !connected && !_connecting && !IsDepthTrialRunning; DisconnectButton.IsEnabled = connected && !_connecting;
         BackendBox.IsEnabled = DeviceIndexBox.IsEnabled = ChannelBox.IsEnabled = BitrateBox.IsEnabled = !connected && !_connecting;
-        MasterBox.IsEnabled = connected && !_calibrating && !stopping;
-        BeginCalibrationButton.IsEnabled = connected && !_calibrating && !stopping;
+        MasterBox.IsEnabled = available && !_calibrating;
+        BeginCalibrationButton.IsEnabled = available && !_calibrating;
         EndCalibrationButton.IsEnabled = _calibrating;
-        JogPlusButton.IsEnabled = JogMinusButton.IsEnabled = connected && _calibrating && !stopping;
-        CalibrationMotorBox.IsEnabled = !_calibrating;
-        SendAllButton.IsEnabled = connected && !_sendingBatch && !_calibrating && !stopping;
-        EnabledColumn.IsReadOnly = connected;
-        NodeMappingList.IsEnabled = TriggerBox.IsEnabled = !connected;
+        JogPlusButton.IsEnabled = JogMinusButton.IsEnabled = available && _calibrating;
+        CalibrationPanel.IsEnabled = DepthCalibrationButton.IsEnabled = DepthMotor is not null && !IsDepthTrialRunning;
+        DepthTargetBox.IsEnabled = DepthMotor is not null && !IsDepthTrialRunning;
+        DepthNodeEnabledBox.IsEnabled = DepthMotor is not null && !connected && !_connecting;
+        NodeMappingList.IsEnabled = TriggerBox.IsEnabled = !connected && !_connecting;
+        UpdateDepthReadout(available && !_calibrating && masterEnabled);
         ConnectionBadge.Text = _connecting ? "● 正在连接" : connected ? BackendBox.SelectedIndex == 1 ? "● 模拟设备已连接" : "● CAN 已连接" : "● 未连接";
         ConnectionBadge.Foreground = new System.Windows.Media.SolidColorBrush(connected ? System.Windows.Media.Color.FromRgb(17,107,87) : System.Windows.Media.Color.FromRgb(99,118,110));
+        UpdateDepthTrialControls();
     }
 
-    private void CalibrateRow_Click(object sender, RoutedEventArgs e)
+    private void UpdateDepthReadout(bool readyForTarget)
     {
-        CalibrationMotorBox.SelectedIndex = (int)((Button)sender).Tag; MainTabs.SelectedIndex = 1;
+        var calibration = DepthMotor is { } motor ? _settings.Motors[motor.Index] : null;
+        var calibrated = calibration is { LimitsSet: true, FitValid: true };
+        DepthCalibrationText.Text = calibrated ? "已标定" : calibration?.LimitsSet == true ? "待深度拟合" : "待限位标定";
+        DepthRangeText.Text = calibrated && DepthRange(calibration!) is { } range
+            ? $"行程 {range.Min:0.#}–{range.Max:0.#} mm" : "";
+        SendDepthButton.IsEnabled = readyForTarget && calibrated && !_sendingDepthTarget
+            && DepthMotor is { HasFreshFeedback: true, OnlineText: "在线" };
+        DepthCommandHint.Text = DepthMotor switch
+        {
+            null => "未配置节点 11，请在参数设置中检查节点映射。",
+            { Enabled: false } => "节点 11 已停用，可断开连接后在参数设置中启用。",
+            _ when IsDepthTrialRunning => "播深性能测试正在控制单体。",
+            _ when !calibrated => "完成限位标定和深度拟合后，可以下发目标。",
+            _ when _controller?.IsConnected != true => "请连接 CAN 设备。",
+            { OnlineText: "报警" } => "节点 11 伺服报警，请检查驱动器。",
+            { HasFreshFeedback: false } => "等待节点 11 的有效位置反馈。",
+            _ when _controller?.MasterEnabled != true => "开启控制总开关后可下发目标。",
+            _ => ""
+        };
+        DepthCommandHint.Visibility = DepthCommandHint.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
+
+    private static (double Min, double Max)? DepthRange(ServoCalibration calibration)
+    {
+        var shallow = calibration.FitA * calibration.LimitMin + calibration.FitB;
+        var deep = calibration.FitA * calibration.LimitMax + calibration.FitB;
+        return double.IsFinite(shallow) && double.IsFinite(deep) ? (Math.Min(shallow, deep), Math.Max(shallow, deep)) : null;
+    }
+
+    private void CalibrateRow_Click(object sender, RoutedEventArgs e) => MainTabs.SelectedIndex = 1;
     private async void BeginCalibration_Click(object sender, RoutedEventArgs e) => await Run(async () =>
     {
         CancelPendingMotion(); CommitSettings(); await Controller.BeginCalibrationAsync(CalibrationIndex); _calibrating = true; SyncMaster(false);
@@ -268,14 +313,22 @@ public partial class MainWindow : Window
         _jogHeld = false; if (_calibrating && _controller != null) await _controller.EndCalibrationAsync();
         _calibrating = false;
     }
-    private void CalibrationMotor_Changed(object sender, SelectionChangedEventArgs e) { if (!_loading) LoadCalibration(); }
     private void Mode_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (!_loading && _draft != null) { _draft = _draft with { Mode = ModeBox.SelectedIndex == 0 ? CalibrationMode.Direct : CalibrationMode.Indirect }; BuildCalibrationInputs(); }
     }
     private void LoadCalibration()
     {
-        _draft = _settings.Motors[CalibrationIndex];
+        _draft = DepthMotor is { } motor ? _settings.Motors[motor.Index] : null;
+        if (_draft is null)
+        {
+            ShallowBox.Clear();
+            DeepBox.Clear();
+            CalibrationInputs.Clear();
+            InvalidateFit();
+            UpdateCalibrationLive();
+            return;
+        }
         _loading = true; ModeBox.SelectedIndex = (int)_draft.Mode; _loading = false;
         ShallowBox.Text = _draft.LimitsSet ? _draft.LimitMin.ToString() : ""; DeepBox.Text = _draft.LimitsSet ? _draft.LimitMax.ToString() : "";
         BuildCalibrationInputs(); UpdateCalibrationLive();
@@ -307,8 +360,7 @@ public partial class MainWindow : Window
     private void InvalidateFit() { _fit = null; if (SaveFitButton != null) SaveFitButton.IsEnabled = false; if (FitText != null) FitText.Text = "标定点有变化，请重新计算拟合"; }
     private void UpdateCalibrationLive()
     {
-        var snapshot = Motors.ElementAtOrDefault(CalibrationIndex)?.Snapshot;
-        CalibrationLiveText.Text = snapshot?.Position is int pos ? $"当前位置：{pos}   {(snapshot.Online ? "在线" : "离线")}" : "当前位置：—";
+        CalibrationLiveText.Text = DepthMotor is { } motor ? $"当前位置 {motor.PositionText}    {motor.OnlineText}" : "未配置节点 11";
     }
     private int FreshPosition()
     {
@@ -397,9 +449,9 @@ public partial class MainWindow : Window
         var merged = CalibrationFile.Apply(cal, _settings.Motors[cal.MotorIndex]);
         var motors = _settings.Motors.ToList(); motors[cal.MotorIndex] = merged;
         var next = _settings with { Motors = motors };
-        _controller?.UpdateSettings(next);
+        _controller?.UpdateSettings(ControllerSettings(next));
         try { _store.Save(next); }
-        catch { _controller?.UpdateSettings(_settings); throw; }
+        catch { _controller?.UpdateSettings(ControllerSettings(_settings)); throw; }
         _settings = next;
         if (_draft?.MotorIndex == merged.MotorIndex) _draft = merged;
     }
@@ -415,24 +467,24 @@ public partial class MainWindow : Window
     private void Import_Click(object sender, RoutedEventArgs e) => _ = Run(() =>
     {
         if (_controller?.IsConnected == true) throw new InvalidOperationException("导入标定前请先断开连接。");
+        var targetIndex = CalibrationIndex;
         var dialog = new OpenFileDialog { Filter = "伺服标定 JSON|*.json", Title = "导入安卓或电脑端伺服标定" }; if (dialog.ShowDialog(this) != true) return Task.CompletedTask;
         var source = CalibrationFile.Import(File.ReadAllText(dialog.FileName, Encoding.UTF8));
         var selected = SelectImport(source); if (selected == null) return Task.CompletedTask;
-        var imported = CalibrationFile.Apply(selected, _settings.Motors[CalibrationIndex]);
-        PersistCalibration(imported); LoadCalibration(); Status($"已将标定导入{CalibrationIndex + 1}号，节点地址保持{imported.NodeId}。"); return Task.CompletedTask;
+        var imported = CalibrationFile.Apply(selected, _settings.Motors[targetIndex]);
+        PersistCalibration(imported); LoadCalibration(); Status("已导入节点 11 的标定。"); return Task.CompletedTask;
     });
     private ServoCalibration? SelectImport(IReadOnlyList<ServoCalibration> source)
     {
         var window = new Window { Owner = this, Title = "选择要导入的标定", Width = 540, Height = 400, WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize };
         var panel = new DockPanel { Margin = new Thickness(20) };
-        var target = new ComboBox { ItemsSource = Enumerable.Range(1, 8).Select(i => $"导入到 {i} 号伺服").ToList(), SelectedIndex = CalibrationIndex };
+        var target = new TextBlock { Text = "将所选标定导入播深单体 · CANopen ID 11" };
         DockPanel.SetDock(target, Dock.Top); panel.Children.Add(target);
         var list = new ListBox { ItemsSource = source.Select(s => $"来源 {s.MotorIndex + 1} 号 · 节点{s.NodeId} · {s.Label} · {(s.FitValid ? "已拟合" : "仅限位")}").ToList(), SelectedIndex = 0, Margin = new Thickness(4, 10, 4, 10) };
         var confirm = new Button { Content = "导入所选标定", HorizontalAlignment = HorizontalAlignment.Right }; DockPanel.SetDock(confirm, Dock.Bottom); panel.Children.Add(confirm); panel.Children.Add(list);
         confirm.Click += (_, _) => { if (list.SelectedIndex >= 0) window.DialogResult = true; };
         window.Content = panel;
         if (window.ShowDialog() != true) return null;
-        CalibrationMotorBox.SelectedIndex = target.SelectedIndex;
         return source[list.SelectedIndex];
     }
     private void Export_Click(object sender, RoutedEventArgs e) => _ = Run(() =>
@@ -440,7 +492,7 @@ public partial class MainWindow : Window
         var calibrated = _settings.Motors.Where(m => m.LimitsSet || m.FitValid).ToList();
         if (calibrated.Count == 0) throw new InvalidOperationException("尚无已保存的标定数据。");
         var dialog = new SaveFileDialog { Filter = "伺服标定 JSON|*.json", FileName = $"servoCalibration_{DateTime.Now:yyyyMMdd_HHmmss}.json" }; if (dialog.ShowDialog(this) != true) return Task.CompletedTask;
-        File.WriteAllText(dialog.FileName, CalibrationFile.Export(calibrated, typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "1.0.1"), new UTF8Encoding(false)); Status("标定已导出，可导入安卓端。"); return Task.CompletedTask;
+        File.WriteAllText(dialog.FileName, CalibrationFile.Export(calibrated, AppVersion), new UTF8Encoding(false)); Status("标定已导出，可导入安卓端。"); return Task.CompletedTask;
     });
     private void FlushLogs()
     {
@@ -461,7 +513,11 @@ public partial class MainWindow : Window
     {
         if (_allowClose) return;
         e.Cancel = true; if (_closing) return; _closing = true; CancelPendingMotion(); IsEnabled = false;
-        try { StopDepthMonitor(); if (_controller != null) await _controller.DisposeAsync(); }
+        try
+        {
+            try { await StopDepthTrialAsync(); }
+            finally { StopDepthMonitor(); if (_controller != null) await _controller.DisposeAsync(); }
+        }
         catch (Exception ex) { MessageBox.Show(this, "停机未能确认：" + ex.Message + "\n请在设备侧确认机构已停止。", "连接异常", MessageBoxButton.OK, MessageBoxImage.Warning); }
         finally
         {

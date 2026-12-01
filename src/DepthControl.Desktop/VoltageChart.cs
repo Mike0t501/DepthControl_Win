@@ -22,7 +22,7 @@ public sealed class VoltageChart : FrameworkElement
     protected override void OnRender(DrawingContext drawing)
     {
         base.OnRender(drawing);
-        var plot = new Rect(68, 12, Math.Max(1, ActualWidth - 88), Math.Max(1, ActualHeight - 45));
+        var plot = new Rect(54, 12, Math.Max(1, ActualWidth - 74), Math.Max(1, ActualHeight - 39));
         drawing.DrawRectangle(new SolidColorBrush(Color.FromRgb(247, 250, 248)), null, plot);
         var values = _samples.SelectMany(sample => new[] { sample.LatestMv, sample.MeanMv }).Where(value => value.HasValue && double.IsFinite(value.Value)).Select(value => value!.Value).ToArray();
         var low = values.Length == 0 ? 0 : Math.Max(0, values.Min() - Math.Max(10, (values.Max() - values.Min()) * .1));

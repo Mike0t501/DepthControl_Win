@@ -2,6 +2,8 @@
 **/obj/
 artifacts/
 .vs/
+/.dotnet/
+/.vscode/test-local.runsettings
 *.user
 *.suo
 Thumbs.db

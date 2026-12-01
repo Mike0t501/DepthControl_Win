@@ -1,6 +1,8 @@
 # 播深控制 Windows 上位机
 
-面向 Windows 10/11 x64 的 YZ 伺服标定、深度下发与 CANBoard 播深电压监测工具。C#、.NET 10、WPF。
+面向 Windows 10/11 x64 的 YZ 伺服标定、深度下发、播深性能测试与 CANBoard 电压监测工具。C#、.NET 10、WPF。
+
+当前版本为 **1.4.0**。交付包名为 `DepthControl-1.4.0-win-x64.zip`，程序窗口标题显示版本号。[1.4.0 发布说明](docs/RELEASE_1.4.0.md)
 
 ## 启动
 
@@ -8,7 +10,7 @@
 真实设备还需要 GCAN USB 驱动，以及 VC++ 2013 x64 运行库（`MSVCR120.dll`）；安装方法见
 [使用说明](docs/USER_GUIDE.md) 和 [厂商 SDK 核查记录](docs/GCAN_SDK.md)。
 
-首次默认 CAN1、500 kbit/s、设备索引0、8路节点11–18。点动2000 RPM、定位500 RPM、
+首次默认 CAN1、500 kbit/s、设备索引0，播深控制仅启用 CANopen ID 11。点动2000 RPM、定位500 RPM、
 加速度10000 RPM/s。总开关启动关闭，编辑目标不会触发运动，必须点击下发。
 
 **1.0.1已完成Node12单电机空载实测并修复停止逻辑。** 默认定位采用Bit4上升沿。
@@ -35,22 +37,25 @@
 
 - 按住点动、松开停止；最浅/最深软件限位。
 - 直接测量5点标定，或20/40/60/80/100 mm挡块法标定。
-- 线性拟合、逐路与全部目标下发、状态反馈和全部停止。
+- 首个“播深控制与监测”页集中显示 CANopen ID 11 伺服的换算深度、执行状态和手动控制，以及第 1 单体 CANBoard（`0x680`）的在线状态、电压和最近 60 秒双电压曲线。
+- ID 11 播深性能测试，支持往返深度梯度、到位停留、单级超时和手动中止。需要采集 CSV 时，使用顶部的文件记录。
 - 安卓 `vfremake.servoCalibration` v1 JSON 导入导出。
 - 完整CAN收发CSV文件记录、醒目的全局记录状态、按CAN ID实时统计与离线模拟，见[记录说明](docs/CAN_RECORDING.md)。
-- CANBoard 第1–8行及未配号板的实时电压、诊断和最近60秒双电压曲线。
+- 展开“CANBoard 维护”可选第 1–8 行或未配号板，查看所选节点的诊断。
 - 当前 dingoFW 直出采数固件的参数读写、回读确认、Flash保存和出厂节点配号。
+- CANBoard 研究流开启、关闭、四档采样间隔、自动关闭时间及研究帧统计；本程序同时只开启一块板。
 
 检测节点显示“最近10 ms电压”和“周期平均电压”，单位mV；不做电压到播种深度转换，不参与伺服控制。
-固定滤波参数只读；常规监测不启用研究流。不包含施肥、GNSS、处方图、检测节点标定和自动播深试验流程；CAN原始报文可独立记录为CSV。
+固定滤波参数只读；研究流需手动开启，常规监测不自动启用。研究采样间隔1/2/4/10 ms与常规上报周期10–1000 ms分别设置；研究原始帧可记录为CSV，曲线仍显示STATUS电压。不包含施肥、GNSS、处方图和检测节点标定。
 
-检测节点与伺服共用当前USB-CAN连接，CANBoard固定500 kbit/s。使用第五个“播深监测”页面，
-先读取实际参数，再按需修改并回读；普通参数写入后须另点“保存Flash”。未配号板基址0x6C0，
+检测节点与伺服共用当前 USB-CAN 连接，CANBoard 固定 500 kbit/s。在“播深控制与监测”页展开“CANBoard 维护”，
+先读取实际参数，再按需修改并回读。普通参数写入后须另点“保存到节点 Flash”。未配号板基址 `0x6C0`，
 配号时只接一块未配号板，并确认目标行未占用。断开或重连不会自动重放配置。
 
 仅检查检测板可执行 `DepthControl.Diagnostics.exe depth-probe 10 0 0`，以正常CAN模式提供ACK，
 只发送检测板参数读取请求，不创建伺服控制器。附加`--verify-config`会临时改变上报周期并恢复；
 仅当原配置没有未保存修改时，再保存恢复后的配置。报告位于`artifacts/hardware/canboard-时间/`。
+附加`--verify-research`会验证四档研究流、自动关闭、手动关闭和1000 Hz持续60秒接收，并恢复原参数；这是会实际改变板卡RAM配置的测试。
 不要与主程序或其他占用同一盒子的程序同时运行。
 
 ## 开发与构建
@@ -65,6 +70,7 @@ dotnet publish src/DepthControl.Desktop/DepthControl.Desktop.csproj -c Release -
 
 也可执行 `tools/Build.ps1 -Publish`，或通过 `-Dotnet` 指定 SDK 的 `dotnet.exe`。
 发布脚本附带中文说明、厂商SDK来源及硬件验收表，并生成ZIP。
+所有项目版本统一在 `Directory.Build.props` 中维护；发布脚本按版本号生成 `artifacts/DepthControl-<版本号>-win-x64.zip` 和对应的 `.sha256` 校验文件。升级版本时同步更新桌面程序 `app.manifest` 的四段版本号及发布说明。
 
 配置默认保存在 `%LOCALAPPDATA%\DepthControl\config.json`。开发验证可用
 `--profile <独立目录>` 隔离配置。运行时位置、在线、总开关及待执行命令不会保存。

@@ -68,6 +68,7 @@ public static class DepthNodeProtocol
         var valid = sub switch
         {
             9 => word is >= 10 and <= 1000,
+            11 => word <= 3600,
             12 or 13 or 14 or 15 => word <= 5000,
             16 => float.IsFinite(f) && f is >= 0.9f and <= 1.1f,
             17 => float.IsFinite(f) && f is >= -100f and <= 100f,

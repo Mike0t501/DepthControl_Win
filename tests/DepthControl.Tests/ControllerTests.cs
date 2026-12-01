@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using DepthControl.Core;
 
 namespace DepthControl.Tests;
@@ -133,8 +134,9 @@ public sealed class ControllerTests
         var after = transport.Frames.Skip(releasedAt).Where(f => f.Frame.Id == 0x60B && f.Frame.Data[0] != 0x40).ToArray();
         var zero = after.Where(f => ProtocolTests.Index(f.Frame) == 0x60FF && ProtocolTests.Value(f.Frame) == 0).ToArray();
         Assert.Equal(3, zero.Length);
-        Assert.True(zero[1].AtMs - zero[0].AtMs >= 48);
-        Assert.True(zero[2].AtMs - zero[1].AtMs >= 48);
+        // TickCount64 can quantize a 50ms delay to 47ms on Windows. Measure elapsed time directly.
+        Assert.True(Stopwatch.GetElapsedTime(zero[0].SentAtTicks, zero[1].SentAtTicks).TotalMilliseconds >= 48);
+        Assert.True(Stopwatch.GetElapsedTime(zero[1].SentAtTicks, zero[2].SentAtTicks).TotalMilliseconds >= 48);
         Assert.Equal(0x6040, ProtocolTests.Index(after[^2].Frame));
         Assert.Equal(7u, ProtocolTests.Value(after[^2].Frame));
         Assert.Equal(0x6060, ProtocolTests.Index(after[^1].Frame));
@@ -336,7 +338,7 @@ public sealed class ControllerTests
         await controller.StartAsync(new());
         await WaitUntilAsync(() => controller.Snapshots[0].Position.HasValue);
         transport.Respond = false;
-        await WaitUntilAsync(() => !controller.Snapshots[0].Online, 3000);
+        await WaitUntilAsync(() => !controller.Snapshots[0].Online, 4000);
         Assert.False(controller.Snapshots[0].Online);
     }
 
@@ -393,7 +395,7 @@ public sealed class ControllerTests
     }
 
     [Fact]
-    public async Task PositionThatDoesNotReachTargetTimesOutAndNeverRetriesTheMove()
+    public async Task PositionMoveWithFreshFeedbackCanReachTargetAfterFifteenSeconds()
     {
         var transport = new TestTransport();
         await using var controller = new ServoController(transport, Settings());
@@ -403,10 +405,17 @@ public sealed class ControllerTests
         await WaitUntilAsync(() => controller.Snapshots[0].Position.HasValue);
         await controller.SetMasterEnabledAsync(true);
         await controller.MoveDepthAsync(0, 120);
-        await WaitUntilAsync(() => !controller.MasterEnabled, 17000);
-        Assert.Contains(errors, e => e.Contains("15 秒内未到达目标", StringComparison.Ordinal));
+        await Task.Delay(15_500);
+        Assert.True(controller.MasterEnabled);
+        Assert.Contains("等待实际位置反馈", controller.Snapshots[0].CommandStatus);
+        Assert.Empty(errors);
         Assert.Single(transport.Writes(), f => ProtocolTests.Index(f.Frame) == 0x607A);
-        controller.UpdateSettings(Settings()); // Timeout has released the active-motor guard.
+        Assert.DoesNotContain(transport.Writes(), f => ProtocolTests.Index(f.Frame) == 0x6040
+            && ProtocolTests.Value(f.Frame) == 0x010F);
+
+        transport.EmitPdo(11, 2000);
+        Assert.Contains("已到目标", controller.Snapshots[0].CommandStatus);
+        controller.UpdateSettings(Settings()); // Arrival has released the active-motor guard.
     }
 
     [Fact]
@@ -478,7 +487,7 @@ public sealed class ControllerTests
         await controller.SetMasterEnabledAsync(true);
         await controller.MoveDepthAsync(0, 100);
         transport.Respond = false;
-        await WaitUntilAsync(() => !controller.Snapshots[0].Online, 3000);
+        await WaitUntilAsync(() => !controller.Snapshots[0].Online, 4000);
         var recoveryAt = Environment.TickCount64;
         transport.Respond = true;
         await WaitUntilAsync(() => controller.Snapshots[0].Online && controller.Snapshots[0].PositionAtMs >= recoveryAt);
@@ -489,6 +498,220 @@ public sealed class ControllerTests
         Assert.Equal(new byte[] { 1, 11 }, frames[0].Data);
         Assert.Equal(new ushort[] { 0x6060, 0x6040, 0x6040, 0x6040 },
             frames.Where(f => f.Id == 0x60B && f.Data[0] != 0x40).Take(4).Select(ProtocolTests.Index));
+    }
+
+    [Fact]
+    public async Task PdoAndSdoCannotEstablishOnlineOrRefreshHeartbeat()
+    {
+        var transport = new TestTransport { AutomaticFeedback = false };
+        await using var controller = new ServoController(transport, Settings());
+        await controller.StartAsync(new());
+        transport.EmitPdo(11, -1234, 0x0427);
+        transport.Emit(SdoFeedback(11, 0x6064, 9999, 4));
+        transport.Emit(SdoFeedback(11, 0x6041, 0x0808, 2));
+        var state = controller.Snapshots[0];
+        Assert.False(state.Online);
+        Assert.Equal(0, state.LastHeardMs);
+        Assert.Equal(-1234, state.Position);
+        Assert.Equal(87.66, state.DepthMm!.Value, 6);
+        Assert.Equal(0x0427, state.StatusWord);
+        await controller.SetMasterEnabledAsync(true);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => controller.MoveDepthAsync(0, 120));
+        Assert.Empty(transport.Writes());
+
+        transport.EmitHeartbeat(11);
+        var heartbeatAt = controller.Snapshots[0].LastHeardMs;
+        transport.EmitPdo(11, -1234);
+        transport.Emit(SdoFeedback(11, 0x6064, 9999, 4));
+        Assert.Equal(heartbeatAt, controller.Snapshots[0].LastHeardMs);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(0x7F)]
+    public async Task ValidHeartbeatEstablishesOnlineWithoutInventingPosition(byte state)
+    {
+        var transport = new TestTransport { AutomaticFeedback = false };
+        await using var controller = new ServoController(transport, Settings());
+        await controller.StartAsync(new());
+        transport.EmitHeartbeat(11, state);
+        var snapshot = controller.Snapshots[0];
+        Assert.True(snapshot.Online);
+        Assert.True(snapshot.LastHeardMs > 0);
+        Assert.Null(snapshot.Position);
+        Assert.Null(snapshot.DepthMm);
+        Assert.Equal(0, snapshot.PositionAtMs);
+        await controller.SetMasterEnabledAsync(true);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => controller.MoveDepthAsync(0, 120));
+        Assert.Empty(transport.Writes());
+    }
+
+    [Fact]
+    public async Task InvalidHeartbeatFramesCannotEstablishOrExtendOnline()
+    {
+        var transport = new TestTransport { AutomaticFeedback = false };
+        await using var controller = new ServoController(transport, Settings());
+        await controller.StartAsync(new());
+        var invalid = new[]
+        {
+            new CanFrame(0x70B, [1]), new CanFrame(0x70B, []), new CanFrame(0x70B, [5, 0]),
+            new CanFrame(0x70B, [5], Extended: true), new CanFrame(0x70B, [5], Remote: true),
+            new CanFrame(0x70C, [5])
+        };
+        foreach (var frame in invalid) transport.Emit(frame);
+        Assert.False(controller.Snapshots[0].Online);
+        Assert.Equal(0, controller.Snapshots[0].LastHeardMs);
+        transport.EmitHeartbeat(11);
+        var heartbeatAt = controller.Snapshots[0].LastHeardMs;
+        await Task.Delay(30);
+        foreach (var frame in invalid) transport.Emit(frame);
+        Assert.Equal(heartbeatAt, controller.Snapshots[0].LastHeardMs);
+    }
+
+    [Fact]
+    public async Task IdleConnectionSendsOnlyNmtAndStationaryPdoStaysFresh()
+    {
+        var transport = new TestTransport { Respond = false };
+        await using var controller = new ServoController(transport, Settings());
+        await controller.StartAsync(new());
+        transport.Respond = true;
+        await WaitUntilAsync(() => controller.Snapshots[0].Position.HasValue);
+        var firstPositionAt = controller.Snapshots[0].PositionAtMs;
+        await Task.Delay(1700);
+        var snapshot = controller.Snapshots[0];
+        Assert.True(snapshot.Online);
+        Assert.Equal(0, snapshot.Position);
+        Assert.Equal(100, snapshot.DepthMm);
+        Assert.True(snapshot.PositionAtMs > firstPositionAt);
+        Assert.True(Environment.TickCount64 - snapshot.PositionAtMs < 500);
+        Assert.Single(transport.Frames);
+        Assert.Equal(0u, transport.Frames.Single().Frame.Id);
+        Assert.Empty(transport.Writes());
+    }
+
+    [Fact]
+    public async Task HeartbeatLossGoesOfflineAfterThreeSecondsDespitePdoAndSdo()
+    {
+        var transport = new TestTransport();
+        await using var controller = new ServoController(transport, Settings());
+        await controller.StartAsync(new());
+        transport.HeartbeatsEnabled = false;
+        var heartbeatAt = controller.Snapshots[0].LastHeardMs;
+        await Task.Delay(2150);
+        Assert.True(controller.Snapshots[0].Online);
+        transport.Emit(SdoFeedback(11, 0x6064, 9999, 4));
+        await WaitUntilAsync(() => !controller.Snapshots[0].Online, 1800);
+        Assert.True(Environment.TickCount64 - heartbeatAt > 3000);
+        Assert.Equal(heartbeatAt, controller.Snapshots[0].LastHeardMs);
+        Assert.True(Environment.TickCount64 - controller.Snapshots[0].PositionAtMs < 500);
+        await controller.SetMasterEnabledAsync(true);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => controller.MoveDepthAsync(0, 120));
+        transport.EmitHeartbeat(11);
+        Assert.True(controller.Snapshots[0].Online);
+        await Task.Delay(150);
+        Assert.Empty(transport.Writes()); // Recovery does not replay any target.
+    }
+
+    [Fact]
+    public async Task HeartbeatContinuesButStalePdoRejectsNewMotionAndKeepsLastReading()
+    {
+        var transport = new TestTransport { PdoEnabled = false };
+        await using var controller = new ServoController(transport, Settings());
+        await controller.StartAsync(new());
+        transport.EmitPdo(11, 1234);
+        var positionAt = controller.Snapshots[0].PositionAtMs;
+        await Task.Delay(1650);
+        transport.Emit(SdoFeedback(11, 0x6064, 9999, 4));
+        Assert.True(controller.Snapshots[0].Online);
+        Assert.Equal(1234, controller.Snapshots[0].Position);
+        Assert.Equal(112.34, controller.Snapshots[0].DepthMm!.Value, 6);
+        Assert.Equal(positionAt, controller.Snapshots[0].PositionAtMs);
+        await controller.SetMasterEnabledAsync(true);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => controller.MoveDepthAsync(0, 120));
+        Assert.Contains("位置反馈过期", error.Message);
+        Assert.Empty(transport.Writes());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IndependentHeartbeatOrPdoLossDuringMotionStopsWithoutReplaying(bool loseHeartbeat)
+    {
+        var transport = new TestTransport();
+        await using var controller = new ServoController(transport, Settings());
+        await controller.StartAsync(new());
+        await controller.SetMasterEnabledAsync(true);
+        await controller.MoveDepthAsync(0, 120);
+        if (loseHeartbeat) transport.HeartbeatsEnabled = false;
+        else transport.PdoEnabled = false;
+        var lastFeedbackAt = loseHeartbeat ? controller.Snapshots[0].LastHeardMs : controller.Snapshots[0].PositionAtMs;
+        await WaitUntilAsync(() => !controller.MasterEnabled, 4200);
+        Assert.True(Environment.TickCount64 - lastFeedbackAt >= (loseHeartbeat ? 3000 : 2000));
+        Assert.Equal(!loseHeartbeat, controller.Snapshots[0].Online);
+        await WaitUntilAsync(() => !controller.IsStopping);
+        Assert.Contains(transport.Writes(), f => ProtocolTests.Index(f.Frame) == 0x6040 && ProtocolTests.Value(f.Frame) == 0x010F);
+        transport.HeartbeatsEnabled = transport.PdoEnabled = true;
+        await WaitUntilAsync(() => controller.Snapshots[0].Online);
+        await Task.Delay(200);
+        Assert.False(controller.MasterEnabled);
+        Assert.Single(transport.Writes(), f => ProtocolTests.Index(f.Frame) == 0x607A);
+    }
+
+    [Fact]
+    public async Task JogStopStillReadsSdoPositionWithoutOverwritingPdoDisplay()
+    {
+        var transport = new TestTransport { PdoEnabled = false, Position = -5000 };
+        await using var controller = new ServoController(transport, Settings());
+        await controller.StartAsync(new());
+        transport.EmitPdo(11, 1234, 0x0427);
+        await controller.BeginCalibrationAsync(0);
+        await controller.JogAsync(0, 1);
+        var beforeStop = controller.Snapshots[0];
+        await controller.StopJogAsync(0);
+        Assert.Equal(2, transport.Frames.Count(f => f.Frame.Id == 0x60B && f.Frame.Data[0] == 0x40
+            && ProtocolTests.Index(f.Frame) == 0x6064));
+        var afterStop = controller.Snapshots[0];
+        Assert.Equal(beforeStop.Position, afterStop.Position);
+        Assert.Equal(beforeStop.DepthMm, afterStop.DepthMm);
+        Assert.Equal(beforeStop.PositionAtMs, afterStop.PositionAtMs);
+        Assert.Equal(beforeStop.StatusWord, afterStop.StatusWord);
+    }
+
+    [Fact]
+    public async Task ReconnectClearsOldHeartbeatAndPositionUntilNewFramesArrive()
+    {
+        var transport = new TestTransport();
+        await using var controller = new ServoController(transport, Settings());
+        await controller.StartAsync(new());
+        Assert.True(controller.Snapshots[0].Online);
+        Assert.NotNull(controller.Snapshots[0].Position);
+        transport.Fail();
+        transport.AutomaticFeedback = false;
+        await controller.StartAsync(new());
+        var state = controller.Snapshots[0];
+        Assert.False(state.Online);
+        Assert.Equal(0, state.LastHeardMs);
+        Assert.Null(state.Position);
+        Assert.Null(state.DepthMm);
+        Assert.Equal(0, state.PositionAtMs);
+        Assert.Equal(0, state.StatusWord);
+        Assert.False(controller.MasterEnabled);
+        transport.EmitPdo(11, 1234);
+        Assert.False(controller.Snapshots[0].Online);
+        transport.EmitHeartbeat(11);
+        Assert.True(controller.Snapshots[0].Online);
+        Assert.Empty(transport.Writes());
+    }
+
+    private static CanFrame SdoFeedback(int node, ushort index, uint value, int length)
+    {
+        var data = new byte[8];
+        data[0] = length == 4 ? (byte)0x43 : (byte)0x4B;
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(1), index);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), value);
+        return new CanFrame((uint)(0x580 + node), data);
     }
 
     private static async Task WaitUntilAsync(Func<bool> predicate, int timeoutMs = 1500)
@@ -505,6 +728,9 @@ public sealed class ControllerTests
     {
         public bool IsConnected { get; private set; }
         public bool Respond { get; set; } = true;
+        public bool AutomaticFeedback { get; set; } = true;
+        public bool HeartbeatsEnabled { get; set; } = true;
+        public bool PdoEnabled { get; set; } = true;
         public ushort? HoldIndex { get; set; }
         public ushort? WrongAckIndex { get; init; }
         public int? IgnoreNodeId { get; init; }
@@ -516,14 +742,40 @@ public sealed class ControllerTests
         public byte? ModeReadbackOverride { get; set; }
         private readonly ConcurrentDictionary<int, uint> targetVelocities = new();
         private readonly ConcurrentDictionary<int, uint> modes = new();
+        private readonly ConcurrentDictionary<int, byte> startedNodes = new();
+        private CancellationTokenSource feedbackLifetime = new();
+        private Task feedbackTask = Task.CompletedTask;
         private CanFrame? delayedZeroVelocityAck;
         public bool HasDelayedZeroVelocityAck => Volatile.Read(ref delayedZeroVelocityAck) is not null;
         public int Position { get; init; }
-        public ConcurrentQueue<(CanFrame Frame, long AtMs)> Frames { get; } = new();
+        public ConcurrentQueue<(CanFrame Frame, long AtMs, long SentAtTicks)> Frames { get; } = new();
         public event Action<CanFrame>? FrameReceived;
         public event Action<string>? Faulted;
-        public Task ConnectAsync(CanConnectionOptions options, CancellationToken cancellationToken = default)
-        { IsConnected = true; return Task.CompletedTask; }
+        public async Task ConnectAsync(CanConnectionOptions options, CancellationToken cancellationToken = default)
+        {
+            await DisconnectAsync(cancellationToken);
+            feedbackLifetime.Dispose();
+            feedbackLifetime = new CancellationTokenSource();
+            startedNodes.Clear();
+            IsConnected = true;
+            feedbackTask = FeedbackAsync(feedbackLifetime.Token);
+        }
+        private async Task FeedbackAsync(CancellationToken token)
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(100));
+            try
+            {
+                while (await timer.WaitForNextTickAsync(token))
+                    foreach (var node in startedNodes.Keys) EmitAutomaticFeedback(node);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        }
+        private void EmitAutomaticFeedback(int node)
+        {
+            if (!IsConnected || !Respond || !AutomaticFeedback || node == IgnoreNodeId) return;
+            if (HeartbeatsEnabled) EmitHeartbeat(node);
+            if (PdoEnabled) EmitPdo(node, Position);
+        }
         public async Task SendAsync(CanFrame frame, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -531,7 +783,12 @@ public sealed class ControllerTests
             if (frame.Id is >= 0x601 and <= 0x67F && frame.Data.Length == 8 && frame.Data[0] != 0x40
                 && ProtocolTests.Index(frame) == DelayWriteIndex)
                 await Task.Delay(40, cancellationToken);
-            Frames.Enqueue((frame, Environment.TickCount64));
+            Frames.Enqueue((frame, Environment.TickCount64, Stopwatch.GetTimestamp()));
+            if (frame.Id == 0 && frame.Data.Length == 2 && frame.Data[0] == 1)
+            {
+                startedNodes[frame.Data[1]] = 1;
+                EmitAutomaticFeedback(frame.Data[1]);
+            }
             if (Respond && frame.Id is >= 0x601 and <= 0x67F && frame.Data.Length == 8)
             {
                 var index = ProtocolTests.Index(frame);
@@ -563,26 +820,38 @@ public sealed class ControllerTests
                 if (!read && index == 0x60FF && ProtocolTests.Value(frame) == 0 && DelayZeroVelocityAck)
                     Volatile.Write(ref delayedZeroVelocityAck, reply);
                 else FrameReceived?.Invoke(reply);
-                if (!read && EmitPositionOnWrite)
-                {
-                    var pdo = new byte[6];
-                    BinaryPrimitives.WriteInt32LittleEndian(pdo, Position);
-                    BinaryPrimitives.WriteUInt16LittleEndian(pdo.AsSpan(4), 0x0437);
-                    FrameReceived?.Invoke(new CanFrame(frame.Id - 0x480, pdo));
-                }
+                if (!read && EmitPositionOnWrite && PdoEnabled) EmitPdo(node, Position);
             }
         }
-        public List<(CanFrame Frame, long AtMs)> Writes() => Frames.Where(f => f.Frame.Id is >= 0x601 and <= 0x67F
+        public List<(CanFrame Frame, long AtMs, long SentAtTicks)> Writes() => Frames.Where(f => f.Frame.Id is >= 0x601 and <= 0x67F
             && f.Frame.Data.Length == 8 && f.Frame.Data[0] != 0x40).ToList();
         public void Fail() { IsConnected = false; Faulted?.Invoke("拔出 USB"); }
-        public void EmitBootup(int nodeId) => FrameReceived?.Invoke(new CanFrame((uint)(0x700 + nodeId), [0]));
+        public void Emit(CanFrame frame) => FrameReceived?.Invoke(frame);
+        public void EmitHeartbeat(int nodeId, byte state = 5) => Emit(new CanFrame((uint)(0x700 + nodeId), [state]));
+        public void EmitBootup(int nodeId) => EmitHeartbeat(nodeId, 0);
+        public void EmitPdo(int nodeId, int position, ushort status = 0x0437)
+        {
+            var data = new byte[6];
+            BinaryPrimitives.WriteInt32LittleEndian(data, position);
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(4), status);
+            Emit(new CanFrame((uint)(0x180 + nodeId), data));
+        }
         public void ReleaseZeroVelocityAck()
         {
             DelayZeroVelocityAck = false;
             var reply = Interlocked.Exchange(ref delayedZeroVelocityAck, null);
             if (reply is not null) FrameReceived?.Invoke(reply);
         }
-        public Task DisconnectAsync(CancellationToken cancellationToken = default) { IsConnected = false; return Task.CompletedTask; }
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public async Task DisconnectAsync(CancellationToken cancellationToken = default)
+        {
+            IsConnected = false;
+            feedbackLifetime.Cancel();
+            await feedbackTask;
+        }
+        public async ValueTask DisposeAsync()
+        {
+            await DisconnectAsync();
+            feedbackLifetime.Dispose();
+        }
     }
 }

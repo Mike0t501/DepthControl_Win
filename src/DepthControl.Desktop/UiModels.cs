@@ -24,20 +24,34 @@ public sealed class MotorRow(ServoCalibration calibration) : NotifyModel
     private ServoSnapshot _snapshot = new(calibration.MotorIndex, calibration.NodeId);
     public int Index => calibration.MotorIndex;
     public string RowLabel => $"{Index + 1} 号";
-    public bool Enabled { get => _enabled; set => Set(ref _enabled, value); }
+    public bool Enabled
+    {
+        get => _enabled;
+        set { if (Set(ref _enabled, value)) RefreshFeedback(); }
+    }
     public string NodeText { get => _nodeText; set { if (Set(ref _nodeText, value)) Notify(nameof(NodeId)); } }
     public int NodeId => int.TryParse(NodeText, out var n) ? n : 0;
     public string Label { get => _label; set => Set(ref _label, value); }
     public string TargetText { get => _target; set => Set(ref _target, value); }
-    public string OnlineText => !_snapshot.Online ? "离线" : (_snapshot.StatusWord & 0x0808) != 0 ? "报警" : "在线";
-    public string PositionText => _snapshot.Position?.ToString() ?? "—";
-    public string DepthText => _snapshot.DepthMm?.ToString("F1") ?? "—";
+    public string OnlineText => !Enabled ? "已停用" : !_snapshot.Online ? "离线" : (_snapshot.StatusWord & 0x0808) != 0 ? "报警" : "在线";
+    public bool HasFreshFeedback => Enabled && _snapshot.Online && _snapshot.Position.HasValue
+        && Environment.TickCount64 - _snapshot.PositionAtMs <= 1000;
+    public string PositionText => HasFreshFeedback ? _snapshot.Position!.Value.ToString() : "—";
+    public string DepthText => HasFreshFeedback ? _snapshot.DepthMm?.ToString("F1") ?? "—" : "—";
     public string CommandStatus => _snapshot.CommandStatus;
     public ServoSnapshot Snapshot => _snapshot;
     public void Update(ServoSnapshot snapshot)
     {
         _snapshot = snapshot;
-        foreach (var name in new[] { nameof(OnlineText), nameof(PositionText), nameof(DepthText), nameof(CommandStatus) }) Notify(name);
+        RefreshFeedback();
+        Notify(nameof(CommandStatus));
+    }
+
+    private void RefreshFeedback()
+    {
+        Notify(nameof(OnlineText));
+        Notify(nameof(PositionText));
+        Notify(nameof(DepthText));
     }
 }
 

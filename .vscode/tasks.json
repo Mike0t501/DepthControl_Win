@@ -1,0 +1,36 @@
+{
+  "version": "2.0.0",
+  "options": {
+    "cwd": "${workspaceFolder}",
+    "env": {
+      "Path": "${workspaceFolder}\\.dotnet;${env:Path}"
+    }
+  },
+  "tasks": [
+    {
+      "label": "Build DepthControl (Debug)",
+      "type": "process",
+      "command": "dotnet",
+      "args": [
+        "build", "DepthControl.sln", "-c", "Debug", "--nologo",
+        "-p:GenerateFullPaths=true"
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": "$msCompile"
+    },
+    {
+      "label": "Build DepthControl (Release)",
+      "type": "process",
+      "command": "dotnet",
+      "args": [
+        "build", "DepthControl.sln", "-c", "Release", "--nologo",
+        "-p:GenerateFullPaths=true"
+      ],
+      "group": "build",
+      "problemMatcher": "$msCompile"
+    }
+  ]
+}

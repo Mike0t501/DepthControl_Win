@@ -22,7 +22,7 @@ internal static class Program
         if (args.Length is < 1 or > 5 || args[0] != "listen")
         {
             Console.Error.WriteLine("Usage: DepthControl.Diagnostics listen [seconds=3] [deviceIndex=0] [channel=0] [bitrate=500000]");
-            Console.Error.WriteLine("       DepthControl.Diagnostics depth-probe [seconds=10] [deviceIndex=0] [channel=0] [--verify-config]");
+            Console.Error.WriteLine("       DepthControl.Diagnostics depth-probe [seconds=10] [deviceIndex=0] [channel=0] [--verify-config] [--verify-research]");
             return 1;
         }
         int seconds, device, channel, bitrate;

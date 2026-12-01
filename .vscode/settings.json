@@ -1,0 +1,6 @@
+{
+  "terminal.integrated.env.windows": {
+    "Path": "${workspaceFolder}\\.dotnet;${env:Path}"
+  },
+  "dotnet.unitTests.runSettingsPath": ".vscode/test-local.runsettings"
+}

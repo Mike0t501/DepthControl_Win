@@ -33,12 +33,13 @@ public sealed record AppSettings
     public int Acceleration { get; init; } = 10_000;
     public PositionTriggerMode TriggerMode { get; init; } = PositionTriggerMode.Bit4Edge;
     public List<ServoCalibration> Motors { get; init; } = Enumerable.Range(0, 8)
-        .Select(i => new ServoCalibration { MotorIndex = i, NodeId = 11 + i }).ToList();
+        .Select(i => new ServoCalibration { MotorIndex = i, NodeId = 11 + i, Enabled = i == 0 }).ToList();
 }
 
 public sealed record CanConnectionOptions(uint DeviceIndex = 0, uint Channel = 0, int Bitrate = 500_000, bool ListenOnly = false);
 public sealed record CanFrame(uint Id, byte[] Data, long TimestampMs = 0, bool Extended = false, bool Remote = false);
 public sealed record CanLogEntry(DateTimeOffset Time, string Direction, uint Id, byte[] Data, string Message = "");
+// LastHeardMs is the last valid CANopen heartbeat only; PositionAtMs is the last TPDO1.
 public sealed record ServoSnapshot(int MotorIndex, int NodeId, bool Online = false, int? Position = null,
     double? DepthMm = null, ushort StatusWord = 0, long LastHeardMs = 0, long PositionAtMs = 0,
     string CommandStatus = "未下发");

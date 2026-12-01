@@ -28,37 +28,91 @@
       </Grid>
     </Border>
     <TabControl x:Name="MainTabs" Background="Transparent" BorderThickness="0" SelectionChanged="MainTabs_SelectionChanged">
-      <TabItem Header="深度控制">
-        <ScrollViewer VerticalScrollBarVisibility="Auto">
-          <StackPanel Margin="0,14,0,0">
-            <Border Style="{StaticResource Card}"><Grid><Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-              <StackPanel><TextBlock Text="目标深度下发" FontSize="20" FontWeight="Bold" /><TextBlock Text="编辑目标不会运动。开启总开关后，点击本路或全部下发。" Foreground="#587269" Margin="0,6,0,12" /><WrapPanel>
-                <CheckBox x:Name="MasterBox" Content="控制总开关" FontSize="18" FontWeight="Bold" Checked="Master_Changed" Unchecked="Master_Changed" />
-                <TextBlock Text="全局目标 mm" VerticalAlignment="Center" Margin="22,0,4,0" /><TextBox x:Name="GlobalTargetBox" Text="50" Width="100" /><Button Content="填入全部" Style="{StaticResource Secondary}" Click="FillAll_Click" />
-              </WrapPanel></StackPanel>
-              <Button x:Name="SendAllButton" Grid.Column="1" Content="下发全部" Width="150" VerticalAlignment="Center" FontSize="19" Click="SendAll_Click" />
-            </Grid></Border>
-            <Border Style="{StaticResource Card}" Padding="0"><DataGrid x:Name="MotorGrid" ItemsSource="{Binding Motors}" AutoGenerateColumns="False" SelectionMode="Single" IsReadOnly="False">
-              <DataGrid.Columns>
-                <DataGridCheckBoxColumn x:Name="EnabledColumn" Header="启用" Binding="{Binding Enabled, UpdateSourceTrigger=PropertyChanged}" Width="62" />
-                <DataGridTextColumn Header="路号" Binding="{Binding RowLabel}" IsReadOnly="True" Width="64" />
-                <DataGridTextColumn Header="节点" Binding="{Binding NodeId}" IsReadOnly="True" Width="64" />
-                <DataGridTextColumn Header="状态" Binding="{Binding OnlineText}" IsReadOnly="True" Width="80" />
-                <DataGridTextColumn Header="编码器位置" Binding="{Binding PositionText}" IsReadOnly="True" Width="120" />
-                <DataGridTextColumn Header="换算深度 mm" Binding="{Binding DepthText}" IsReadOnly="True" Width="120" />
-                <DataGridTextColumn Header="待下发 mm" Binding="{Binding TargetText, UpdateSourceTrigger=PropertyChanged}" Width="110" />
-                <DataGridTextColumn Header="执行结果" Binding="{Binding CommandStatus}" IsReadOnly="True" Width="*" MinWidth="110" />
-                <DataGridTemplateColumn Header="操作" Width="180"><DataGridTemplateColumn.CellTemplate><DataTemplate><StackPanel Orientation="Horizontal"><Button Content="下发" Padding="12,5" Tag="{Binding Index}" Click="SendRow_Click" /><Button Content="标定" Padding="12,5" Tag="{Binding Index}" Style="{StaticResource Secondary}" Click="CalibrateRow_Click" /></StackPanel></DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
-              </DataGrid.Columns>
-            </DataGrid></Border>
-            <TextBlock Text="本页深度由伺服编码器与标定系数换算；检测节点的回传电压请查看“播深监测”。" Foreground="#587269" Margin="4,0" />
+      <TabItem x:Name="DepthDashboardTab" Header="播深控制与监测">
+        <ScrollViewer x:Name="DepthDashboardScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel Margin="0,7,0,0">
+            <TextBlock Text="1 号播深单体" FontSize="20" FontWeight="Bold" Margin="4,0,0,6" />
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="1.12*" />
+              </Grid.ColumnDefinitions>
+              <Border Style="{StaticResource Card}" Padding="18,12" VerticalAlignment="Top">
+                <StackPanel x:Name="DepthUnitPanel">
+                  <DockPanel LastChildFill="False">
+                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                      <TextBlock Text="伺服控制" FontSize="22" FontWeight="Bold" />
+                      <TextBlock Text="CANopen ID 11" Foreground="#587269" Margin="10,0,0,0" />
+                    </StackPanel>
+                    <Border DockPanel.Dock="Right" CornerRadius="6" Padding="12,5">
+                      <Border.Style>
+                        <Style TargetType="Border">
+                          <Setter Property="Background" Value="#E9EEEB" />
+                          <Setter Property="TextElement.Foreground" Value="#405653" />
+                          <Style.Triggers>
+                            <DataTrigger Binding="{Binding OnlineText}" Value="在线">
+                              <Setter Property="Background" Value="#DCEEE5" />
+                              <Setter Property="TextElement.Foreground" Value="#116B57" />
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding OnlineText}" Value="报警">
+                              <Setter Property="Background" Value="#FCE9E7" />
+                              <Setter Property="TextElement.Foreground" Value="#A82323" />
+                            </DataTrigger>
+                          </Style.Triggers>
+                        </Style>
+                      </Border.Style>
+                      <TextBlock Text="{Binding OnlineText, FallbackValue=未配置}" FontWeight="SemiBold" />
+                    </Border>
+                  </DockPanel>
+                  <Grid Margin="0,10,0,0">
+                    <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+                    <Border Background="#E5F1EB" CornerRadius="8" Padding="12,8" Margin="0,0,10,0">
+                      <StackPanel>
+                        <TextBlock Text="伺服解算深度 / mm" Foreground="#385D51" />
+                        <TextBlock Text="{Binding DepthText, FallbackValue=—}" FontSize="32" FontWeight="Bold" Foreground="#116B57" />
+                      </StackPanel>
+                    </Border>
+                    <Border Grid.Column="1" Background="#F2F5F3" CornerRadius="8" Padding="12,8">
+                      <StackPanel>
+                        <TextBlock Text="编码器位置 / pulse" Foreground="#405653" />
+                        <TextBlock Text="{Binding PositionText, FallbackValue=—}" FontSize="32" FontWeight="Bold" />
+                      </StackPanel>
+                    </Border>
+                  </Grid>
+                  <DockPanel Margin="0,5,0,0" LastChildFill="False">
+                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                      <TextBlock x:Name="DepthCalibrationText" Text="待限位标定" FontWeight="SemiBold" />
+                      <TextBlock x:Name="DepthRangeText" Foreground="#587269" Margin="8,0,0,0" />
+                    </StackPanel>
+                    <Button x:Name="DepthCalibrationButton" DockPanel.Dock="Right" Content="前往标定"
+                            Style="{StaticResource Secondary}" Click="CalibrateRow_Click" Margin="4,0,0,0" />
+                  </DockPanel>
+                  <WrapPanel Margin="0,4,0,0">
+                    <CheckBox x:Name="MasterBox" Content="控制总开关" FontSize="16" FontWeight="Bold" Margin="0,0,12,0"
+                              Checked="Master_Changed" Unchecked="Master_Changed" />
+                    <TextBlock Text="目标深度 / mm" Margin="0,0,4,0" />
+                    <TextBox x:Name="DepthTargetBox" Text="{Binding TargetText, UpdateSourceTrigger=PropertyChanged}"
+                             FontSize="18" Width="78" AutomationProperties.Name="目标深度（毫米）" />
+                    <Button x:Name="SendDepthButton" Content="下发目标" MinWidth="108" FontSize="16" Click="SendRow_Click" />
+                  </WrapPanel>
+                  <Grid Margin="0,5,0,0">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition /></Grid.ColumnDefinitions>
+                    <TextBlock Text="执行反馈" FontWeight="SemiBold" Margin="0,0,12,0" />
+                    <TextBlock Grid.Column="1" Text="{Binding CommandStatus, FallbackValue=—}" TextWrapping="Wrap" />
+                  </Grid>
+                  <TextBlock x:Name="DepthCommandHint" Foreground="#587269" Margin="0,5,0,0" TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+              <local:DepthMonitorPanel x:Name="DepthMonitor" Grid.Column="2" VerticalAlignment="Top" />
+            </Grid>
           </StackPanel>
         </ScrollViewer>
       </TabItem>
       <TabItem Header="伺服标定">
-        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="0,14,0,0">
+        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel x:Name="CalibrationPanel" Margin="0,14,0,0">
           <Border Style="{StaticResource Card}"><WrapPanel>
-            <TextBlock Text="标定电机" VerticalAlignment="Center" FontWeight="Bold" /><ComboBox x:Name="CalibrationMotorBox" Width="150" SelectionChanged="CalibrationMotor_Changed" />
+            <TextBlock Text="播深单体 · CANopen ID 11" VerticalAlignment="Center" FontWeight="Bold" Margin="0,0,12,0" />
             <Button x:Name="BeginCalibrationButton" Content="进入标定" Click="BeginCalibration_Click" /><Button x:Name="EndCalibrationButton" Content="结束标定" Style="{StaticResource Secondary}" Click="EndCalibration_Click" IsEnabled="False" />
             <TextBlock x:Name="CalibrationLiveText" Text="当前位置：—" VerticalAlignment="Center" Margin="24,0,0,0" FontSize="19" />
           </WrapPanel></Border>
@@ -86,7 +140,23 @@
         <Border Style="{StaticResource Card}"><StackPanel><TextBlock Text="运动参数" FontSize="20" FontWeight="Bold" /><WrapPanel Margin="0,12,0,0">
           <TextBlock Text="点动 RPM" VerticalAlignment="Center" /><TextBox x:Name="JogSpeedBox" Width="100" /><TextBlock Text="定位 RPM" VerticalAlignment="Center" Margin="20,0,0,0" /><TextBox x:Name="PositionSpeedBox" Width="100" /><TextBlock Text="加速度 RPM/s" VerticalAlignment="Center" Margin="20,0,0,0" /><TextBox x:Name="AccelerationBox" Width="120" /><Button Content="保存参数" Click="SaveSettings_Click" />
         </WrapPanel></StackPanel></Border>
-        <Border Style="{StaticResource Card}"><StackPanel><TextBlock Text="节点地址" FontSize="20" FontWeight="Bold" /><TextBlock Text="仅修改软件中的节点映射，不会向电机写入节点地址。修改前先断开连接。" Foreground="#587269" Margin="0,6,0,14" /><ItemsControl x:Name="NodeMappingList" ItemsSource="{Binding Motors}"><ItemsControl.ItemTemplate><DataTemplate><WrapPanel><TextBlock Text="{Binding RowLabel}" VerticalAlignment="Center" Width="80" /><TextBox Text="{Binding NodeText, UpdateSourceTrigger=PropertyChanged}" Width="100" /><TextBlock Text="备注" VerticalAlignment="Center" Margin="16,0,0,0" /><TextBox Text="{Binding Label, UpdateSourceTrigger=PropertyChanged}" Width="260" /></WrapPanel></DataTemplate></ItemsControl.ItemTemplate></ItemsControl></StackPanel></Border>
+        <Border Style="{StaticResource Card}"><StackPanel>
+          <TextBlock Text="播深单体" FontSize="20" FontWeight="Bold" />
+          <CheckBox x:Name="DepthNodeEnabledBox" Content="启用 CANopen ID 11" IsChecked="{Binding Enabled, Mode=TwoWay}" />
+          <Expander x:Name="NodeMappingList" Header="节点映射与备注">
+            <StackPanel>
+              <TextBlock Text="在对应的标定槽中配置节点 11，修改地址前请先断开连接。这里编辑的是软件映射。" Foreground="#587269" Margin="0,6,0,10" />
+              <ItemsControl ItemsSource="{Binding Motors}">
+                <ItemsControl.ItemTemplate><DataTemplate><WrapPanel>
+                  <TextBlock Text="{Binding RowLabel}" Width="80" />
+                  <TextBox Text="{Binding NodeText, UpdateSourceTrigger=PropertyChanged}" Width="100" />
+                  <TextBlock Text="备注" Margin="16,0,0,0" />
+                  <TextBox Text="{Binding Label, UpdateSourceTrigger=PropertyChanged}" Width="260" />
+                </WrapPanel></DataTemplate></ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Expander>
+        </StackPanel></Border>
         <Border Style="{StaticResource Card}"><StackPanel><TextBlock Text="定位触发兼容模式" FontSize="20" FontWeight="Bold" /><TextBlock Text="默认采用已实测的Bit4上升沿。安卓兼容保留供历史设备对比；切换前必须断开连接，不会因超时自动切换。" Foreground="#587269" TextWrapping="Wrap" Margin="0,6,0,12" /><ComboBox x:Name="TriggerBox" Width="380" HorizontalAlignment="Left" SelectedIndex="1"><ComboBoxItem Content="安卓兼容（000F → 002F）" /><ComboBoxItem Content="Bit4上升沿（002F → 003F）" /></ComboBox><TextBlock x:Name="StoragePathText" Foreground="#587269" Margin="4,18,0,0" TextWrapping="Wrap" /></StackPanel></Border>
       </StackPanel></ScrollViewer></TabItem>
       <TabItem Header="通信日志">
@@ -117,7 +187,67 @@
           </DataGrid>
         </Grid>
       </TabItem>
-      <TabItem Header="播深监测"><local:DepthMonitorPanel x:Name="DepthMonitor" /></TabItem>
+      <TabItem x:Name="DepthTrialTab" Header="播深性能测试">
+        <DockPanel Margin="0,14,0,0">
+            <Border DockPanel.Dock="Top" Style="{StaticResource Card}">
+              <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                  <TextBlock Text="播深性能测试 · CAN ID 11" FontSize="20" FontWeight="Bold" />
+                  <TextBlock x:Name="DepthTrialReadyText" Foreground="#587269" TextWrapping="Wrap" Margin="0,5,0,0" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                  <Button x:Name="StartDepthTrialButton" Content="开始试验" FontSize="17" FontWeight="Bold" MinWidth="125" Click="StartDepthTrial_Click" />
+                  <Button x:Name="StopDepthTrialButton" Content="停止试验" FontSize="17" FontWeight="Bold" MinWidth="125" Background="#B53232" Click="StopDepthTrial_Click" IsEnabled="False" />
+                </StackPanel>
+              </Grid>
+            </Border>
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <Grid VerticalAlignment="Top">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="12" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+              <Border Style="{StaticResource Card}">
+                <StackPanel x:Name="DepthTrialInputs">
+                  <StackPanel.Resources>
+                    <Style x:Key="TrialInputLabel" TargetType="TextBlock"><Setter Property="Margin" Value="4,0" /><Setter Property="Foreground" Value="#405C53" /></Style>
+                  </StackPanel.Resources>
+                  <TextBlock Text="往返梯度" FontSize="19" FontWeight="Bold" Margin="0,0,0,8" />
+                  <UniformGrid Columns="4">
+                    <StackPanel><TextBlock Text="起始深度（mm）" Style="{StaticResource TrialInputLabel}" /><TextBox x:Name="TrialStartBox" Text="20" TextChanged="DepthTrialSequence_Changed" /></StackPanel>
+                    <StackPanel><TextBlock Text="终点深度（mm）" Style="{StaticResource TrialInputLabel}" /><TextBox x:Name="TrialEndBox" Text="80" TextChanged="DepthTrialSequence_Changed" /></StackPanel>
+                    <StackPanel><TextBlock Text="步长（mm）" Style="{StaticResource TrialInputLabel}" /><TextBox x:Name="TrialStepBox" Text="20" TextChanged="DepthTrialSequence_Changed" /></StackPanel>
+                    <StackPanel><TextBlock Text="每级停留（s）" Style="{StaticResource TrialInputLabel}" /><TextBox x:Name="TrialDwellBox" Text="2" /></StackPanel>
+                  </UniformGrid>
+                  <TextBlock x:Name="DepthTrialSequenceText" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap" Margin="4,6,4,10" />
+                  <Expander Header="到位与运动参数" Margin="4,0">
+                    <UniformGrid Columns="2" Margin="0,8,0,0">
+                      <StackPanel><TextBlock Text="到位容差（mm）" Style="{StaticResource TrialInputLabel}" /><TextBox x:Name="TrialToleranceBox" Text="0.5" /></StackPanel>
+                      <StackPanel><TextBlock Text="连续到位次数" Style="{StaticResource TrialInputLabel}" /><TextBox x:Name="TrialStableBox" Text="3" /></StackPanel>
+                      <StackPanel><TextBlock Text="单级超时（s）" Style="{StaticResource TrialInputLabel}" /><TextBox x:Name="TrialTimeoutBox" Text="120" /></StackPanel>
+                      <StackPanel><TextBlock Text="定位速度（RPM）" Style="{StaticResource TrialInputLabel}" /><TextBox x:Name="TrialSpeedBox" /></StackPanel>
+                      <StackPanel><TextBlock Text="加减速度（RPM/s）" Style="{StaticResource TrialInputLabel}" /><TextBox x:Name="TrialAccelerationBox" /></StackPanel>
+                    </UniformGrid>
+                  </Expander>
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="2" Style="{StaticResource Card}">
+                <StackPanel>
+                  <TextBlock x:Name="DepthTrialPhaseText" Text="等待开始" FontSize="19" FontWeight="Bold" />
+                  <ProgressBar x:Name="DepthTrialProgressBar" Height="8" Margin="0,9,0,9" Foreground="{StaticResource Accent}" />
+                  <UniformGrid Columns="3">
+                    <StackPanel><TextBlock Text="目标深度" Foreground="#587269" /><TextBlock x:Name="DepthTrialTargetText" Text="—" FontSize="22" FontWeight="SemiBold" /></StackPanel>
+                    <StackPanel><TextBlock Text="伺服解算深度" Foreground="#587269" /><TextBlock x:Name="DepthTrialActualText" Text="—" FontSize="22" FontWeight="SemiBold" /></StackPanel>
+                    <StackPanel><TextBlock Text="传感器电压" Foreground="#587269" /><TextBlock x:Name="DepthTrialVoltageText" Text="—" FontSize="22" FontWeight="SemiBold" /></StackPanel>
+                  </UniformGrid>
+                  <TextBlock x:Name="DepthTrialMessageText" TextWrapping="Wrap" Margin="0,10,0,0" />
+                  <ScrollViewer x:Name="DepthTrialTimeoutScroll" MaxHeight="76" VerticalScrollBarVisibility="Auto" Visibility="Collapsed" Margin="0,5,0,0">
+                    <TextBlock x:Name="DepthTrialTimeoutsText" TextWrapping="Wrap" Foreground="#A82323" />
+                  </ScrollViewer>
+                </StackPanel>
+              </Border>
+            </Grid>
+            </ScrollViewer>
+        </DockPanel>
+      </TabItem>
     </TabControl>
   </DockPanel>
 </Window>

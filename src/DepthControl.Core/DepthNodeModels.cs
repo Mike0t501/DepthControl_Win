@@ -28,6 +28,12 @@ public sealed record DepthNodeSnapshot(int BaseId)
     public byte? TxDrop { get; init; }
     public long LostFrames { get; init; }
     public int? ReportPeriodMs { get; init; }
+    public byte? ResearchRate { get; init; }
+    public uint? ResearchTimeoutSeconds { get; init; }
+    public long ResearchFrameCount { get; init; }
+    public long LastResearchMs { get; init; }
+    /// <summary>Research CAN frames received in the trailing one-second window.</summary>
+    public double ResearchFps { get; init; }
     public string? ConfigError { get; init; }
 }
 
@@ -35,6 +41,9 @@ public sealed record DepthVoltageSample(long TimestampMs, double? LatestMv, doub
 
 public sealed record DepthNodeParameterSet(IReadOnlyDictionary<byte, uint> Channel,
     IReadOnlyDictionary<byte, uint> Device, string Version, IReadOnlyList<string> Errors);
+
+/// <summary>Readback confirms the selected rate; a missing write ACK cannot confirm that its timer restarted.</summary>
+public sealed record DepthResearchStartResult(byte Rate, uint TimeoutSeconds, bool WriteAcknowledged);
 
 /// <summary>A base write may have succeeded even when later verification or Flash saving failed.</summary>
 public sealed class DepthNodeProvisionException(string message, int actualBaseId, Exception innerException)

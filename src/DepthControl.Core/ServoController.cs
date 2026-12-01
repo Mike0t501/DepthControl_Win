@@ -4,12 +4,12 @@ namespace DepthControl.Core;
 /// One CANopen SDO transaction at a time. Motion sequences are serialized; safety stops cancel
 /// the current sequence and every command that was waiting before the stop. No motion is replayed.
 /// </summary>
-public sealed class ServoController : IAsyncDisposable
+public sealed partial class ServoController : IAsyncDisposable
 {
-    private const int OfflineMs = 2000;
+    private const int HeartbeatTimeoutMs = 3000;
+    private const int PositionFeedbackTimeoutMs = 2000;
     private const int PositionFreshMs = 1500;
     private const int SdoTimeoutMs = 300;
-    private const int PositionTimeoutMs = 15_000;
     private readonly ICanTransport _transport;
     private readonly object _sync = new();
     private readonly SemaphoreSlim _lifecycleGate = new(1);
@@ -18,7 +18,7 @@ public sealed class ServoController : IAsyncDisposable
     private readonly SemaphoreSlim _priorityGate = new(1);
     private AppSettings _settings;
     private readonly Dictionary<int, ServoSnapshot> _snapshots = [];
-    private readonly Dictionary<int, (int Pulse, long StartedAtMs, bool Limited)> _positionTargets = [];
+    private readonly Dictionary<int, (int Pulse, bool Limited)> _positionTargets = [];
     private readonly HashSet<int> _activeMotors = [];
     private readonly HashSet<int> _positionInitializedNodes = [];
     // An SDO reply proves reachability, not CANopen Operational state. Only our explicit
@@ -75,6 +75,7 @@ public sealed class ServoController : IAsyncDisposable
         List<ServoSnapshot> changed = [];
         lock (_sync)
         {
+            EnsureNoDepthTestLocked();
             var addressesChanged = !updated.Motors.Select(m => (m.MotorIndex, m.NodeId)).Order()
                 .SequenceEqual(_settings.Motors.Select(m => (m.MotorIndex, m.NodeId)).Order());
             if (_connected && addressesChanged)
@@ -107,6 +108,7 @@ public sealed class ServoController : IAsyncDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (IsConnected) return;
+            lock (_sync) EnsureNoDepthTestLocked();
             _lifetime.Cancel();
             try { await _background.ConfigureAwait(false); } catch (OperationCanceledException) { }
             _lifetime.Dispose();
@@ -123,12 +125,15 @@ public sealed class ServoController : IAsyncDisposable
                 _nodeEpochs.Clear();
                 _pendingSafetyReason = null;
                 _positionTargets.Clear();
+                foreach (var motor in _settings.Motors)
+                    _snapshots[motor.MotorIndex] = new ServoSnapshot(motor.MotorIndex, motor.NodeId);
                 RenewMotionToken();
             }
+            foreach (var state in Snapshots) Publish(StateChanged, state);
             // Start only the explicitly configured servo nodes. Never broadcast onto a shared bus.
             foreach (var motor in Settings().Motors.Where(m => m.Enabled))
                 await SendNodeStartAsync(motor.NodeId, cancellationToken).ConfigureAwait(false);
-            _background = Task.WhenAll(PollAsync(_lifetime.Token), MonitorAsync(_lifetime.Token));
+            _background = MonitorAsync(_lifetime.Token);
         }
         catch
         {
@@ -147,6 +152,7 @@ public sealed class ServoController : IAsyncDisposable
         lock (_sync)
         {
             EnsureConnected();
+            EnsureNoDepthTestLocked();
             if (_stopRequests != 0) throw new InvalidOperationException("正在停止，请等待停止完成");
             if (_pendingSafetyReason is not null) throw new InvalidOperationException("节点重启后正在执行安全停止，请稍候");
             if (_calibrationMotor.HasValue) throw new InvalidOperationException("请先退出标定模式");
@@ -175,11 +181,13 @@ public sealed class ServoController : IAsyncDisposable
     public async Task BeginCalibrationAsync(int motorIndex, CancellationToken cancellationToken = default)
     {
         Motor(motorIndex);
+        lock (_sync) EnsureNoDepthTestLocked();
         if (!IsConnected) throw new InvalidOperationException("请先连接 CAN 设备");
         await StopAllAsync(cancellationToken).ConfigureAwait(false);
         lock (_sync)
         {
             EnsureConnected();
+            EnsureNoDepthTestLocked();
             if (_stopRequests != 0) throw new InvalidOperationException("正在停止，请稍后进入标定");
             _calibrationMotor = motorIndex;
         }
@@ -297,13 +305,19 @@ public sealed class ServoController : IAsyncDisposable
         }
     }
 
-    public async Task StopAllAsync(CancellationToken cancellationToken = default)
+    public Task StopAllAsync(CancellationToken cancellationToken = default) => StopAllCoreAsync();
+
+    private Task StopAllCoreAsync(DepthTestSession? test = null)
     {
         List<ServoCalibration> motors;
         HashSet<int> online;
         HashSet<int> moving;
+        TaskCompletionSource<Exception?>? testStop = null;
         lock (_sync)
         {
+            if (test?.StopCompletion is { } existingStop) return AwaitDepthTestStopAsync(existingStop.Task);
+            if (test is not null && (!ReferenceEquals(_depthTest, test) || test.ConnectionToken.IsCancellationRequested || !IsConnected))
+                throw new IOException("CAN 连接已断开，无法确认试验电机已停止");
             online = _snapshots.Values.Where(s => s.Online).Select(s => s.MotorIndex).ToHashSet();
             moving = _activeMotors.ToHashSet();
             _stopRequests++;
@@ -316,10 +330,22 @@ public sealed class ServoController : IAsyncDisposable
             _positionInitializedNodes.Clear();
             _pendingSafetyReason = null;
             _positionTargets.Clear();
-            motors = _settings.Motors.Where(m => m.Enabled).ToList();
+            motors = _settings.Motors.Where(m => m.Enabled && (test is null || m.MotorIndex == test.MotorIndex)).ToList();
+            if (_depthTest is { RequiresStop: true, StopCompletion: null } activeTest)
+            {
+                moving.Add(activeTest.MotorIndex);
+                activeTest.StopCompletion = testStop = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
         }
+        return ExecuteStopAsync(motors, online, moving, testStop);
+    }
+
+    private async Task ExecuteStopAsync(List<ServoCalibration> motors, HashSet<int> online, HashSet<int> moving,
+        TaskCompletionSource<Exception?>? testStop)
+    {
         await _priorityGate.WaitAsync().ConfigureAwait(false);
         await _operationGate.WaitAsync().ConfigureAwait(false);
+        Exception? error = null;
         try
         {
             var failed = new HashSet<int>();
@@ -370,6 +396,7 @@ public sealed class ServoController : IAsyncDisposable
                     if (!await BestEffortSendAsync(CanOpenProtocol.Write(motor.NodeId, 0x6040, 2, 0x0006)).ConfigureAwait(false))
                         failed.Add(motor.MotorIndex);
             }
+            else if (testStop is not null) failed.UnionWith(moving);
             foreach (var motor in motors) SetStatus(motor.MotorIndex, failed.Contains(motor.MotorIndex)
                 ? "停机未确认：停止帧发送失败，请现场检查" : IsConnected
                     ? zeroVelocityModeConfirmed.Contains(motor.MotorIndex)
@@ -379,11 +406,17 @@ public sealed class ServoController : IAsyncDisposable
             if (failed.Count != 0)
                 throw new IOException($"第 {string.Join("、", failed.Select(i => i + 1))} 行停机未确认：停止帧发送失败，请现场检查");
         }
+        catch (Exception e)
+        {
+            error = e;
+            throw;
+        }
         finally
         {
             _operationGate.Release();
             _priorityGate.Release();
             lock (_sync) FinishStopLocked();
+            testStop?.TrySetResult(error);
         }
     }
 
@@ -406,12 +439,14 @@ public sealed class ServoController : IAsyncDisposable
     }
 
     private async Task RunMotionAsync(int motorIndex, bool calibration,
-        Func<ServoCalibration, AppSettings, CancellationToken, Task> action, CancellationToken cancellationToken)
+        Func<ServoCalibration, AppSettings, CancellationToken, Task> action, CancellationToken cancellationToken,
+        DepthTestSession? test = null)
     {
         CancellationTokenSource linked;
         lock (_sync)
         {
             EnsureConnected();
+            if (test is null) EnsureNoDepthTestLocked();
             if (_stopRequests != 0) throw new InvalidOperationException("正在停止，请等待停止完成");
             linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _motion.Token, _lifetime.Token);
         }
@@ -430,12 +465,17 @@ public sealed class ServoController : IAsyncDisposable
                     motor = MotorLocked(motorIndex);
                     settings = _settings;
                     if (!motor.Enabled) throw new InvalidOperationException("该行未启用");
-                    if (calibration ? _calibrationMotor != motorIndex : !_masterEnabled || _calibrationMotor.HasValue)
-                        throw new InvalidOperationException(calibration ? "请先进入该行的标定模式" : "请先打开播深总开关");
+                    if (test is null)
+                    {
+                        EnsureNoDepthTestLocked();
+                        if (calibration ? _calibrationMotor != motorIndex : !_masterEnabled || _calibrationMotor.HasValue)
+                            throw new InvalidOperationException(calibration ? "请先进入该行的标定模式" : "请先打开播深总开关");
+                    }
+                    else if (!ReferenceEquals(_depthTest, test)) throw new InvalidOperationException("试验已结束");
                     if (_jogMotor.HasValue) throw new InvalidOperationException("请先松开点动按钮并等待停止");
                     var state = _snapshots[motorIndex];
                     var now = Environment.TickCount64;
-                    if (!state.Online || now - state.LastHeardMs > OfflineMs)
+                    if (!state.Online || now - state.LastHeardMs > HeartbeatTimeoutMs)
                         throw new InvalidOperationException("节点离线，禁止下发运动");
                     if (state.Position is null || now - state.PositionAtMs > PositionFreshMs)
                         throw new InvalidOperationException("位置反馈过期，请等待新反馈");
@@ -449,7 +489,7 @@ public sealed class ServoController : IAsyncDisposable
             catch (OperationCanceledException) when (linked.IsCancellationRequested)
             {
                 bool needsStop;
-                lock (_sync) needsStop = cancellationToken.IsCancellationRequested && _stopRequests == 0
+                lock (_sync) needsStop = test is null && cancellationToken.IsCancellationRequested && _stopRequests == 0
                     && initialSendCount >= 0 && initialSendCount != Interlocked.Read(ref _transmitCount);
                 if (needsStop)
                 {
@@ -467,7 +507,7 @@ public sealed class ServoController : IAsyncDisposable
                 SetStatus(motorIndex, $"下发中止：{e.Message}");
                 EmitError(e.Message);
                 // Invalid/offline rows have not sent a frame. Leave other rows usable.
-                if (initialSendCount < 0 || initialSendCount == Interlocked.Read(ref _transmitCount)) throw;
+                if (test is not null || initialSendCount < 0 || initialSendCount == Interlocked.Read(ref _transmitCount)) throw;
                 // Release the sequence lock before the high-priority stop takes ownership.
                 var stop = StopAllAsync(CancellationToken.None);
                 _operationGate.Release();
@@ -484,6 +524,7 @@ public sealed class ServoController : IAsyncDisposable
         bool initialize;
         lock (_sync)
         {
+            token.ThrowIfCancellationRequested();
             _activeMotors.Add(motor.MotorIndex);
             _positionTargets.Remove(motor.MotorIndex);
             initialize = !_positionInitializedNodes.Contains(motor.NodeId);
@@ -506,7 +547,7 @@ public sealed class ServoController : IAsyncDisposable
             var reached = state.Online && state.Position.HasValue && now - state.PositionAtMs <= PositionFreshMs
                 && Math.Abs((long)state.Position.Value - pulse) <= 50;
             if (reached) _activeMotors.Remove(motor.MotorIndex);
-            else _positionTargets[motor.MotorIndex] = (pulse, now, limited);
+            else _positionTargets[motor.MotorIndex] = (pulse, limited);
             state = state with { CommandStatus = reached ? ReachedStatus(limited)
                 : limited ? $"已下发软件限位 {pulse} pulse，原目标受限；等待反馈"
                     : $"已下发 {pulse} pulse，等待实际位置反馈" };
@@ -635,26 +676,32 @@ public sealed class ServoController : IAsyncDisposable
                 else if (pending.Write ? parsed.Command == 0x60 : parsed.Command is 0x4F or 0x4B or 0x47 or 0x43)
                     pending.Completion.TrySetResult(parsed);
             }
-            UpdateFeedback(parsed.NodeId,
-                !parsed.IsAbort && parsed.Index == 0x6064 && parsed.DataLength == 4 ? unchecked((int)parsed.Value) : null,
-                !parsed.IsAbort && parsed.Index == 0x6041 && parsed.DataLength == 2 ? (ushort)parsed.Value : null);
         }
         else if (CanOpenProtocol.TryParseTpdo1(frame, out var node, out var position, out var status))
-            UpdateFeedback(node, position, status);
+            UpdatePdoFeedback(node, position, status);
         else if (frame.Id is >= 0x701 and <= 0x77F && frame.Data.Length == 1)
             OnHeartbeat((int)frame.Id - 0x700, frame.Data[0]);
     }
 
     private void OnHeartbeat(int nodeId, byte state)
     {
+        if (state is not (0 or 4 or 5 or 0x7F)) return;
         if (state != 0)
         {
+            ServoSnapshot heartbeat;
             lock (_sync)
             {
-                if (_connected && state != 5 && _settings.Motors.Any(m => m.NodeId == nodeId))
-                    InvalidateNodeStartLocked(nodeId);
+                if (!_connected) return;
+                var motor = _settings.Motors.FirstOrDefault(m => m.NodeId == nodeId);
+                if (motor is null) return;
+                if (state != 5) InvalidateNodeStartLocked(nodeId);
+                heartbeat = _snapshots[motor.MotorIndex] with
+                {
+                    Online = true, LastHeardMs = Environment.TickCount64
+                };
+                _snapshots[motor.MotorIndex] = heartbeat;
             }
-            UpdateFeedback(nodeId, null, null);
+            Publish(StateChanged, heartbeat);
             return;
         }
 
@@ -697,7 +744,7 @@ public sealed class ServoController : IAsyncDisposable
         _nodeEpochs[nodeId] = _nodeEpochs.GetValueOrDefault(nodeId) + 1;
     }
 
-    private void UpdateFeedback(int nodeId, int? position, ushort? status)
+    private void UpdatePdoFeedback(int nodeId, int position, ushort status)
     {
         ServoSnapshot? changed = null;
         lock (_sync)
@@ -709,12 +756,11 @@ public sealed class ServoController : IAsyncDisposable
             var now = Environment.TickCount64;
             state = state with
             {
-                Online = true, Position = position ?? state.Position,
-                DepthMm = Depth(position ?? state.Position, motor), StatusWord = status ?? state.StatusWord,
-                LastHeardMs = now, PositionAtMs = position.HasValue ? now : state.PositionAtMs
+                Position = position, DepthMm = Depth(position, motor), StatusWord = status,
+                PositionAtMs = now
             };
-            if (position.HasValue && _positionTargets.TryGetValue(motor.MotorIndex, out var target)
-                && Math.Abs((long)position.Value - target.Pulse) <= 50)
+            if (_positionTargets.TryGetValue(motor.MotorIndex, out var target)
+                && Math.Abs((long)position - target.Pulse) <= 50)
             {
                 _positionTargets.Remove(motor.MotorIndex);
                 _activeMotors.Remove(motor.MotorIndex);
@@ -723,35 +769,6 @@ public sealed class ServoController : IAsyncDisposable
             _snapshots[motor.MotorIndex] = changed = state;
         }
         Publish(StateChanged, changed);
-    }
-
-    private async Task PollAsync(CancellationToken token)
-    {
-        var readStatus = false;
-        try
-        {
-            while (!token.IsCancellationRequested)
-            {
-                foreach (var motor in Settings().Motors.Where(m => m.Enabled))
-                {
-                    if (!await _operationGate.WaitAsync(0, token).ConfigureAwait(false)) continue;
-                    try
-                    {
-                        bool stop;
-                        lock (_sync) stop = _stopRequests != 0;
-                        if (!stop) await RequestAsync(CanOpenProtocol.Read(motor.NodeId,
-                            readStatus ? (ushort)0x6041 : (ushort)0x6064), token, 120).ConfigureAwait(false);
-                    }
-                    catch (TimeoutException) { /* Polling discovers nodes without retrying any motion. */ }
-                    catch (InvalidOperationException e) { EmitError($"只读轮询：{e.Message}"); }
-                    finally { _operationGate.Release(); }
-                }
-                readStatus = !readStatus;
-                await Task.Delay(100, token).ConfigureAwait(false);
-            }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception e) { OnTransportFaulted($"接收轮询失败：{e.Message}"); }
     }
 
     private async Task MonitorAsync(CancellationToken token)
@@ -769,10 +786,10 @@ public sealed class ServoController : IAsyncDisposable
                     var now = Environment.TickCount64;
                     foreach (var state in _snapshots.Values.ToArray())
                     {
-                        if (state.Online && now - state.LastHeardMs > OfflineMs)
+                        if (state.Online && now - state.LastHeardMs > HeartbeatTimeoutMs)
                         {
                             InvalidateNodeStartLocked(state.NodeId);
-                            var offline = state with { Online = false, PositionAtMs = 0 };
+                            var offline = state with { Online = false };
                             _snapshots[state.MotorIndex] = offline;
                             changes.Add(offline);
                         }
@@ -784,10 +801,8 @@ public sealed class ServoController : IAsyncDisposable
                         {
                             var state = _snapshots[index];
                             var motor = MotorLocked(index);
-                            if (!state.Online || now - state.PositionAtMs > OfflineMs)
+                            if (!state.Online || now - state.PositionAtMs > PositionFeedbackTimeoutMs)
                                 reason = $"第 {index + 1} 行运动期间反馈中断，触发全部停止";
-                            else if (_positionTargets.TryGetValue(index, out var target) && now - target.StartedAtMs > PositionTimeoutMs)
-                                reason = $"第 {index + 1} 行在 15 秒内未到达目标，请检查控制字模式与现场机构；停止且不自动重发";
                             else if ((state.StatusWord & 0x0808) != 0)
                                 reason = $"第 {index + 1} 行故障或内部限位，触发全部停止";
                             else if (_jogMotor == index && motor.LimitsSet && state.Position.HasValue

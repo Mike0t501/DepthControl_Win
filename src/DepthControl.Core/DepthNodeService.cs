@@ -21,7 +21,10 @@ public sealed class DepthNodeService : IDisposable
         public bool BreakBefore = true;
         public long LastInfoMs;
         public long InfoRevision;
+        // Kept independently of the display snapshot: stale STATUS cannot prove that a stream stopped.
+        public bool ResearchMayBeActive;
         public Queue<DepthVoltageSample> Samples = new();
+        public Queue<long> ResearchFrames = new();
     }
     private sealed record Pending(int BaseId, byte Command, ushort Index, byte SubIndex,
         TaskCompletionSource<DepthNodeProtocol.Reply> Completion);
@@ -125,6 +128,7 @@ public sealed class DepthNodeService : IDisposable
             EnsureWritable(baseId);
             foreach (var (sub, value) in changes.OrderBy(p => p.Key))
             {
+                if (sub == 11) InvalidateResearchValue(baseId, sub, session.Token);
                 await WriteVerifiedAsync(baseId, DepthNodeProtocol.ChannelIndex, sub, value, baseId, session.Token).ConfigureAwait(false);
                 if (sub == 9)
                     lock (_sync)
@@ -136,7 +140,85 @@ public sealed class DepthNodeService : IDisposable
             }
             SetConfigError(baseId, null, session.Token);
         }
-        catch (Exception e) when (e is not OperationCanceledException && !session.IsCancellationRequested) { SetConfigError(baseId, e.Message, session.Token); throw; }
+        catch (Exception e) when (e is not OperationCanceledException && !session.IsCancellationRequested)
+        {
+            var recovery = changes.ContainsKey(11) ? await RefreshResearchAfterFailureAsync(baseId, session.Token).ConfigureAwait(false) : null;
+            SetConfigError(baseId, e.Message + recovery, session.Token);
+            throw;
+        }
+        finally { _operations.Release(); }
+    }
+
+    /// <summary>Checks other online nodes before writing the timeout and then restarting the selected research stream.</summary>
+    public async Task<DepthResearchStartResult> StartResearchAsync(int baseId, byte rate, uint timeoutSeconds,
+        CancellationToken cancellationToken = default)
+    {
+        if (rate is < 1 or > 4) throw new ArgumentOutOfRangeException(nameof(rate), "研究档位必须为 1–4");
+        DepthNodeProtocol.ValidateChannelWrite(11, timeoutSeconds);
+        using var session = LinkSession(cancellationToken);
+        await _operations.WaitAsync(session.Token).ConfigureAwait(false);
+        try
+        {
+            EnsureWritable(baseId);
+            var targetRate = await ReadAsync(baseId, DepthNodeProtocol.ChannelIndex, 10, session.Token).ConfigureAwait(false);
+            if (targetRate > 4) throw new InvalidOperationException($"节点 0x{baseId:X3} 返回不支持的研究档位 {targetRate}");
+            await ReadAsync(baseId, DepthNodeProtocol.ChannelIndex, 11, session.Token).ConfigureAwait(false);
+            int[] otherNodes;
+            lock (_sync)
+                otherNodes = _nodes.Values.Where(node => node.Snapshot.BaseId != baseId && (node.ResearchMayBeActive || Refresh(node).Online ||
+                    node.Snapshot.ResearchFrameCount > 0 && _nowMs() - node.Snapshot.LastResearchMs < 1000))
+                    .Select(node => node.Snapshot.BaseId).ToArray();
+            foreach (var otherBase in otherNodes)
+            {
+                uint otherRate;
+                try { otherRate = await ReadAsync(otherBase, DepthNodeProtocol.ChannelIndex, 10, session.Token).ConfigureAwait(false); }
+                catch (Exception error) when (error is not OperationCanceledException)
+                { throw new InvalidOperationException($"无法确认节点 0x{otherBase:X3} 的研究状态，尚未下发研究设置", error); }
+                if (otherRate != 0)
+                    throw new InvalidOperationException($"节点 0x{otherBase:X3} 的研究档位为 {otherRate}，请先关闭该节点研究流");
+            }
+
+            EnsureWritable(baseId);
+            InvalidateResearchValue(baseId, 11, session.Token);
+            await WriteVerifiedAsync(baseId, DepthNodeProtocol.ChannelIndex, 11, timeoutSeconds, baseId, session.Token).ConfigureAwait(false);
+            EnsureWritable(baseId);
+            InvalidateResearchValue(baseId, 10, session.Token);
+            lock (_sync)
+            {
+                session.Token.ThrowIfCancellationRequested();
+                Node(baseId).ResearchMayBeActive = true;
+            }
+            var acknowledged = await WriteVerifiedAsync(baseId, DepthNodeProtocol.ChannelIndex, 10, rate, baseId, session.Token).ConfigureAwait(false);
+            SetConfigError(baseId, acknowledged ? null : "研究档位已回读；写入应答超时，重新计时未确认。", session.Token);
+            return new DepthResearchStartResult(rate, timeoutSeconds, acknowledged);
+        }
+        catch (Exception error) when (error is not OperationCanceledException && !session.IsCancellationRequested)
+        {
+            var recovery = await RefreshResearchAfterFailureAsync(baseId, session.Token).ConfigureAwait(false);
+            SetConfigError(baseId, error.Message + recovery, session.Token);
+            throw;
+        }
+        finally { _operations.Release(); }
+    }
+
+    /// <summary>Can stop a node even after an incomplete parameter read; no Flash write or automatic retry is performed.</summary>
+    public async Task StopResearchAsync(int baseId, CancellationToken cancellationToken = default)
+    {
+        using var session = LinkSession(cancellationToken);
+        await _operations.WaitAsync(session.Token).ConfigureAwait(false);
+        try
+        {
+            EnsureWritable(baseId);
+            InvalidateResearchValue(baseId, 10, session.Token);
+            await WriteVerifiedAsync(baseId, DepthNodeProtocol.ChannelIndex, 10, 0, baseId, session.Token).ConfigureAwait(false);
+            SetConfigError(baseId, null, session.Token);
+        }
+        catch (Exception error) when (error is not OperationCanceledException && !session.IsCancellationRequested)
+        {
+            var recovery = await RefreshResearchAfterFailureAsync(baseId, session.Token).ConfigureAwait(false);
+            SetConfigError(baseId, error.Message + recovery, session.Token);
+            throw;
+        }
         finally { _operations.Release(); }
     }
 
@@ -217,20 +299,71 @@ public sealed class DepthNodeService : IDisposable
 
     private async Task<uint> ReadAsync(int baseId, ushort index, byte sub, CancellationToken token)
     {
-        var response = await ExchangeAsync(DepthNodeProtocol.Read(baseId, index, sub), baseId, token).ConfigureAwait(false);
-        if (response.Command == 5) throw new InvalidOperationException("节点不支持此参数");
-        return response.Value;
+        try
+        {
+            var response = await ExchangeAsync(DepthNodeProtocol.Read(baseId, index, sub), baseId, token).ConfigureAwait(false);
+            if (response.Command == 5) throw new InvalidOperationException("节点不支持此参数");
+            if (index == DepthNodeProtocol.ChannelIndex && sub is 10 or 11)
+                lock (_sync)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var node = Node(baseId);
+                    if (sub == 10) node.ResearchMayBeActive = response.Value != 0;
+                    node.Snapshot = sub == 10
+                        ? node.Snapshot with { ResearchRate = response.Value <= 4 ? (byte)response.Value : null }
+                        : node.Snapshot with { ResearchTimeoutSeconds = response.Value <= 3600 ? response.Value : null };
+                }
+            return response.Value;
+        }
+        catch
+        {
+            if (index == DepthNodeProtocol.ChannelIndex && sub is 10 or 11) InvalidateResearchValue(baseId, sub, token);
+            throw;
+        }
     }
-    private async Task WriteVerifiedAsync(int baseId, ushort index, byte sub, uint value, int replyBase, CancellationToken token)
+    private async Task<bool> WriteVerifiedAsync(int baseId, ushort index, byte sub, uint value, int replyBase, CancellationToken token)
     {
+        var acknowledged = false;
         try
         {
             var reply = await ExchangeAsync(DepthNodeProtocol.Write(baseId, index, sub, value), replyBase, token).ConfigureAwait(false);
             if (reply.Value != value) throw new InvalidOperationException($"参数 {sub} 写入应答不一致");
+            acknowledged = true;
         }
         catch (TimeoutException) { /* Rejected writes have no response; a real read distinguishes them. */ }
         var actual = await ReadAsync(replyBase, index, sub, token).ConfigureAwait(false);
         if (actual != value) throw new InvalidOperationException($"参数 {sub} 未生效，回读 {actual}，期望 {value}");
+        return acknowledged;
+    }
+
+    private void InvalidateResearchValue(int baseId, byte sub, CancellationToken token)
+    {
+        lock (_sync)
+        {
+            if (token.IsCancellationRequested) return;
+            var node = Node(baseId);
+            node.Snapshot = sub == 10 ? node.Snapshot with { ResearchRate = null }
+                : node.Snapshot with { ResearchTimeoutSeconds = null };
+        }
+    }
+
+    private async Task<string?> RefreshResearchAfterFailureAsync(int baseId, CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return null;
+        InvalidateResearchValue(baseId, 10, token);
+        InvalidateResearchValue(baseId, 11, token);
+        var errors = new List<string>();
+        foreach (byte sub in new byte[] { 10, 11 })
+        {
+            try { await ReadAsync(baseId, DepthNodeProtocol.ChannelIndex, sub, token).ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                if (token.IsCancellationRequested) break;
+                errors.Add($"{sub}: {error.Message}");
+            }
+        }
+        return errors.Count == 0 ? "；已重新读取实际研究设置，之前成功的写入不会自动撤销。"
+            : "；部分研究设置无法确认：" + string.Join("；", errors);
     }
     private async Task BurnAsync(int baseId, CancellationToken token)
     {
@@ -305,12 +438,15 @@ public sealed class DepthNodeService : IDisposable
                     {
                         Online = true, LastStatusMs = now, LatestMv = status.LatestMv, MeanMv = status.MeanMv,
                         SpanMv = status.SpanMv, Flags = status.Flags, CfgCrc = status.CfgCrc,
-                        Sequence = status.Sequence, LostFrames = node.Snapshot.LostFrames + lost
+                        Sequence = status.Sequence, LostFrames = node.Snapshot.LostFrames + lost,
+                        ResearchRate = (status.Flags & (byte)DepthNodeFlags.Research) == 0 ? (byte)0
+                            : (node.HasStatus && fresh || node.Snapshot.ResearchRate == 0) ? null : node.Snapshot.ResearchRate
                     };
                     node.Samples.Enqueue(new DepthVoltageSample(now, status.LatestMv, status.MeanMv,
                         node.BreakBefore || fresh || lost > 0 || (status.Flags & 128) != 0));
                     node.BreakBefore = false;
                     node.HasStatus = true;
+                    node.ResearchMayBeActive = (status.Flags & (byte)DepthNodeFlags.Research) != 0;
                     TrimSamples(node, now);
                     break;
                 case 3:
@@ -331,20 +467,53 @@ public sealed class DepthNodeService : IDisposable
                         TxDrop = info.TxDrop, VersionCompatible = compatible,
                         Online = compatible && Refresh(node).Online
                     };
-                    if (!compatible) { node.HasStatus = false; node.BreakBefore = true; }
+                    if (!compatible)
+                    {
+                        node.HasStatus = false; node.BreakBefore = true;
+                        node.ResearchFrames.Clear();
+                        node.Snapshot = node.Snapshot with { ResearchRate = null, ResearchTimeoutSeconds = null, ResearchFps = 0 };
+                    }
                     break;
-                // Requests, research data and reserved offsets are consumed but never interpreted as CANopen.
+                case 4:
+                    if (!node.Snapshot.VersionCompatible) return;
+                    node.ResearchMayBeActive = true;
+                    node.ResearchFrames.Enqueue(now);
+                    TrimResearchFrames(node, now);
+                    node.Snapshot = node.Snapshot with
+                    {
+                        ResearchFrameCount = node.Snapshot.ResearchFrameCount + 1,
+                        LastResearchMs = now
+                    };
+                    break;
+                // Requests and reserved offsets are consumed but never interpreted as CANopen.
             }
         }
     }
 
-    private DepthNodeSnapshot Refresh(NodeState node) => node.Snapshot with
-    { Online = _active && _transport.IsConnected && node.HasStatus && node.Snapshot.VersionCompatible &&
-        _nowMs() - node.Snapshot.LastStatusMs <= TimeoutMs(node) };
+    private DepthNodeSnapshot Refresh(NodeState node)
+    {
+        var now = _nowMs();
+        TrimResearchFrames(node, now);
+        var stale = node.HasStatus && now - node.Snapshot.LastStatusMs > TimeoutMs(node);
+        var available = _active && _transport.IsConnected && node.Snapshot.VersionCompatible;
+        if (!available) node.Snapshot = node.Snapshot with { ResearchRate = null, ResearchTimeoutSeconds = null, ResearchFps = 0 };
+        if (stale) node.Snapshot = node.Snapshot with { ResearchRate = null };
+        var online = available && node.HasStatus && !stale;
+        return node.Snapshot with
+        {
+            Online = online,
+            ResearchFps = online && (node.Snapshot.Flags & (byte)DepthNodeFlags.Research) != 0 ? node.ResearchFrames.Count : 0
+        };
+    }
     private static int TimeoutMs(NodeState node) => node.Snapshot.ReportPeriodMs is { } period ? Math.Max(1000, 3 * period) : 3000;
     private static void TrimSamples(NodeState node, long now)
     {
         while (node.Samples.Count != 0 && (node.Samples.Count > 6000 || node.Samples.Peek().TimestampMs < now - 60_000)) node.Samples.Dequeue();
+    }
+    private static void TrimResearchFrames(NodeState node, long now)
+    {
+        while (node.ResearchFrames.Count != 0 &&
+            (node.ResearchFrames.Count > 4096 || node.ResearchFrames.Peek() <= now - 1000)) node.ResearchFrames.Dequeue();
     }
     private static void ResetNode(NodeState node, long now)
     {
@@ -352,6 +521,8 @@ public sealed class DepthNodeService : IDisposable
         node.HasStatus = false;
         node.LastInfoMs = 0;
         node.BreakBefore = true;
+        node.ResearchMayBeActive = false;
+        node.ResearchFrames.Clear();
     }
     private void ResetNodes()
     {
@@ -398,7 +569,11 @@ public sealed class DepthNodeService : IDisposable
         if (!_session.IsCancellationRequested) _session.Cancel();
         _pending?.Completion.TrySetCanceled();
         _pending = null;
-        foreach (var node in _nodes.Values) node.BreakBefore = true;
+        foreach (var node in _nodes.Values)
+        {
+            node.BreakBefore = true;
+            node.Snapshot = node.Snapshot with { ResearchRate = null, ResearchTimeoutSeconds = null, ResearchFps = 0 };
+        }
     }
     private void Emit(string direction, uint id, byte[] data, string message)
     {

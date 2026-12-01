@@ -1,0 +1,17 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "DepthControl (模拟设备)",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "Build DepthControl (Debug)",
+      "program": "${workspaceFolder}/src/DepthControl.Desktop/bin/Debug/net10.0-windows/DepthControl.exe",
+      "args": ["--simulate", "--profile", "${workspaceFolder}/artifacts/vscode-simulator-profile"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "DOTNET_ROOT_X64": "${workspaceFolder}/.dotnet"
+      }
+    }
+  ]
+}

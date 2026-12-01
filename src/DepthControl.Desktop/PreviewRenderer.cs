@@ -22,15 +22,22 @@ internal static class PreviewRenderer
             try
             {
                 Directory.CreateDirectory(directory);
-                var names = new[] { "01-control", "02-calibration", "03-settings", "04-log", "05-depth-monitor" };
-                foreach (var index in Enumerable.Range(0, tabs.Items.Count))
+                var names = new[] { "01-control-monitor", "02-calibration", "03-settings", "04-log", "05-depth-test" };
+                if (tabs.Items.Count != names.Length)
+                    throw new InvalidOperationException("Preview names must match the desktop tabs.");
+                var monitor = window.FindName("DepthMonitor") as DepthMonitorPanel
+                    ?? throw new InvalidOperationException("The depth dashboard monitor is missing.");
+                for (var index = 0; index < names.Length; index++)
                 {
                     tabs.SelectedIndex = index;
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                     window.UpdateLayout();
                     Capture(window, Path.Combine(directory, names[index] + ".png"));
-                    if ((tabs.Items[index] as TabItem)?.Content is DepthMonitorPanel monitor)
+                    if (index == 0)
                     {
+                        monitor.ShowResearchPreview();
+                        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                        Capture(window, Path.Combine(directory, names[index] + "-research.png"));
                         monitor.ShowConfigurationPreview();
                         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                         Capture(window, Path.Combine(directory, names[index] + "-configuration.png"));
