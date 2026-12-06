@@ -29,7 +29,7 @@
 依次指定秒数、设备索引、通道索引、波特率。它使用只听模式，不发送任何 CAN 报文。
 不要与主程序同时占用同一盒子。
 
-发布包另含`DepthControl.MotorBench.exe`及未经修改的原始EDS参考副本：`probe`查节点、
+自行生成的发布包另含 `DepthControl.MotorBench.exe`。`probe`查节点、
 `inventory`只读对照EDS、`status`只读查状态；`exercise`和`matrix`会让电机运动，
 用于本次无执行机构的30 RPM空载验证。命令格式和原始证据见硬件报告，不要在挂载机构后直接照搬本次测试。
 
@@ -60,7 +60,12 @@
 
 ## 开发与构建
 
-安装 .NET 10 SDK 后在工程目录运行：
+安装 .NET 10 SDK 后即可在 Windows 上构建、测试并使用离线模拟。连接实际设备前，按
+[GCAN SDK 说明](docs/GCAN_SDK.md)准备 x64 DLL 和驱动，按[运行库说明](prerequisites/README.md)按需安装 VC++ 2013 x64。
+如需运行电机台架工具的 EDS 对照功能，请将从设备供应方取得的 EDS 保存为
+`reference/YZ_MOTOR_SN2.eds` 后构建，或运行时向 `inventory` 命令传入文件路径。
+
+在工程目录运行：
 
 ```powershell
 dotnet build DepthControl.sln -c Release

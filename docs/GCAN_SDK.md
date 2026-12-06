@@ -11,7 +11,10 @@
 - [官方 C# x64 示例](https://www.gcan.com.cn/3d05/222b/fb1d/f582/c3e8)
 - [II C 驱动安装说明](https://www.gcan.com.cn/3d05/2129/78a5/d3e1)
 
-2026-11-15 从上述官方页面附件获得原始包，存放于 `native/gcan/source/`；保留原始 SDK 头文件 `native/gcan/ECanVci.h`。运行时仅复制 `native/gcan/win-x64/` 内的两个 DLL。厂商文件未经修改，不属于本项目自有代码；使用及再分发须遵守厂商条款。
+连接真机前，从官方二次开发 DLL 下载页取得 ZIP，将其中 64 位目录的
+`ECanVci64.dll` 与 `CHUSBDLL64.dll` 放入项目的 `native/gcan/win-x64/` 后构建，
+或将两文件放在已构建的应用程序旁。设备驱动按上面的厂商安装说明准备。
+下表记录 2026-11-15 验证所用的厂商文件哈希。
 
 | 文件 | SHA-256 |
 | --- | --- |

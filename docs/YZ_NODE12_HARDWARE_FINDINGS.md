@@ -17,7 +17,7 @@
 
 主要证据位于项目目录的以下位置：
 
-发布包内同一批原始证据位于`verification/hardware/`，目录结构与源码项目的`artifacts/hardware/`对应。参考EDS副本在`reference/YZ_MOTOR_SN2.eds`，与安卓原件哈希一致，未改写。
+发布包内同一批原始证据位于`verification/hardware/`，目录结构与源码项目的`artifacts/hardware/`对应。历史验证所用参考EDS副本位于`reference/YZ_MOTOR_SN2.eds`，与安卓原件哈希一致，未改写。
 
 - `artifacts/hardware/live-inventory-node12/inventory.json`、`can.jsonl`：104项EDS数字对象扫描、3项EDS外探测、旁听与重复读取。
 - `artifacts/hardware/live-exercise-node12/exercise.json`、`controller-can.jsonl`、`original.json`、`cleanup.json`：初轮使用真实Windows控制器的点动、定位、换算与全部停止。

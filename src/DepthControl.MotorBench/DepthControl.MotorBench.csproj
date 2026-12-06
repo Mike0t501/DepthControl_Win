@@ -4,6 +4,6 @@
     <ProjectReference Include="../DepthControl.Core/DepthControl.Core.csproj" />
     <ProjectReference Include="../DepthControl.Can/DepthControl.Can.csproj" />
     <Content Include="../../native/gcan/win-x64/*" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="../../reference/YZ_MOTOR_SN2.eds" Link="reference/YZ_MOTOR_SN2.eds" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../../reference/YZ_MOTOR_SN2.eds" Condition="Exists('../../reference/YZ_MOTOR_SN2.eds')" Link="reference/YZ_MOTOR_SN2.eds" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

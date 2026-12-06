@@ -52,7 +52,10 @@ try {
         if (Test-Path -LiteralPath (Join-Path $projectRoot 'prerequisites')) {
             Copy-Item -LiteralPath (Join-Path $projectRoot 'prerequisites') -Destination $outputDirectory -Recurse -Force
         }
-        Copy-Item -LiteralPath (Join-Path $projectRoot 'reference') -Destination $outputDirectory -Recurse -Force
+        $referenceDirectory = Join-Path $projectRoot 'reference'
+        if (Test-Path -LiteralPath $referenceDirectory) {
+            Copy-Item -LiteralPath $referenceDirectory -Destination $outputDirectory -Recurse -Force
+        }
         $verificationOutput = Join-Path $outputDirectory 'verification'
         New-Item -ItemType Directory -Path $verificationOutput -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $testResults 'all-tests.trx') -Destination $verificationOutput
