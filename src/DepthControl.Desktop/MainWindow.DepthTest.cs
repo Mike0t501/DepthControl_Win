@@ -77,6 +77,7 @@ public partial class MainWindow
         if (_closing || _connecting || _controller is not { IsConnected: true } controller)
             return "请先连接 CAN 设备。";
         if (controller.IsStopping) return "正在停止伺服，请稍候。";
+        if (_rxAutomatic) return "请先停止处方播深作业。";
         if (controller.CalibrationMotorIndex.HasValue) return "请先结束伺服标定。";
         if (controller.MasterEnabled) return "请先关闭深度控制总开关。";
         if (DepthMotor is not { Enabled: true } motor) return "请先启用 ID 11 伺服。";

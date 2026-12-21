@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
 using DepthControl.Core;
+using DepthControl.Prescription;
 
 namespace DepthControl.Desktop;
 
@@ -24,7 +25,7 @@ public partial class MainWindow
             {
                 if (!args.Contains("--profile")) throw new InvalidOperationException("Smoke test requires an isolated --profile.");
                 Directory.CreateDirectory(output);
-                Check(MainTabs.Items.Count == 5 && MainTabs.SelectedIndex == 0 &&
+                Check(MainTabs.Items.Count == 6 && MainTabs.SelectedIndex == 0 &&
                     ReferenceEquals(MainTabs.SelectedItem, DepthDashboardTab) && Equals(DepthDashboardTab.Header, "播深控制与监测"),
                     "the combined depth dashboard opens as the first tab");
                 BackendBox.SelectedIndex = 1;
@@ -58,6 +59,14 @@ public partial class MainWindow
                 Check(!_controller!.MasterEnabled && DepthMotor!.Snapshot.Position == 0, "connect does not move");
                 Check(_fileRecorder.Snapshot.State == CanRecordingState.Recording, "connected recording state is visible");
                 checks.Add("旧配置中的其他伺服停用，深度控制仅使用节点 11，连接无自动运动");
+                var mapIndex = Array.IndexOf(args, "--depth-map");
+                if (mapIndex >= 0)
+                {
+                    await CheckArcGisDepthMapAsync(Path.GetFullPath(args[mapIndex + 1]), output, checks);
+                    File.WriteAllText(Path.Combine(output, "result.json"), JsonSerializer.Serialize(
+                        new { passed = true, checks }, new JsonSerializerOptions { WriteIndented = true }));
+                    return;
+                }
                 DepthTargetBox.Text = "60";
                 Check(DepthMotor!.TargetText == "60" && DepthMotor.Snapshot.Position == 0, "editing target does not move");
                 MasterBox.IsChecked = true;
@@ -90,6 +99,40 @@ public partial class MainWindow
                 await Task.Delay(300);
                 Check(triggers == afterStop, "old target never resumes");
                 checks.Add("全部停止取消目标，重新开总开关不续发");
+                MainTabs.SelectedItem = PrescriptionTab;
+                var layerPath = Path.Combine(AppContext.BaseDirectory, "samples", "prescription", "DepthDemo.shp");
+                Check(ShapefileLoader.ReadFields(layerPath).Contains("播深"), "UTF8 depth field");
+                Prescription.SetMap(ShapefileLoader.Load(layerPath, "播深", false), "DepthDemo.shp · 播深 (mm)");
+                Check(Prescription.IsDemo && Prescription.SourceKind == GnssSourceKind.Simulation, "packaged map selects simulation");
+                Prescription.Speed.Text = "24";
+                Prescription.Lag.Text = "0"; Prescription.Forward.Text = "0"; Prescription.RightOffset.Text = "0";
+                Prescription.Stable.Text = "2"; Prescription.Minimum.Text = "1"; Prescription.FixTimeout.Text = "2500";
+                await TogglePrescriptionAsync(false);
+                await Until(() => _rxRunner?.Latest?.Decision.Ready == true, "preview queries the map");
+                Check(triggers == afterStop && _rxRunner!.LastSent == null && !Prescription.StartButton.IsEnabled, "preview never drives the motor");
+                await TogglePrescriptionAsync(false);
+                Check(Prescription.StartButton.IsEnabled && Prescription.Master.IsChecked == true, "separate start after preview");
+                Prescription.StartButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                await Until(() => _rxRunner?.LastSent?.Sample.Decision.Zone?.DepthMm == 30, "zone 1 dispatch");
+                Check(!SendDepthButton.IsEnabled && !BeginCalibrationButton.IsEnabled && !StartDepthTrialButton.IsEnabled,
+                    "automatic mode locks other motion controls");
+                MainTabs.SelectedItem = DepthDashboardTab;
+                await Until(() => _rxRunner?.LastSent?.Sample.Decision.Zone?.DepthMm == 50 && DepthMotor.Snapshot.Position == 19200,
+                    "zone 2 dispatch and feedback while tab hidden");
+                MainTabs.SelectedItem = PrescriptionTab;
+                await Task.Delay(175);
+                Check(triggers == afterStop + 2, "only one target per depth");
+                PreviewRenderer.Capture(this, Path.Combine(output, "prescription-connected.png"));
+                await Until(() => _rxRunner?.LastSent?.Sample.Decision.Zone?.DepthMm == 30 && DepthMotor.Snapshot.Position == 6400,
+                    "return leg reaches zone 1 target");
+                Check(triggers == afterStop + 3, "one command returning from zone 2");
+                StopAll_Click(this, new RoutedEventArgs());
+                await Until(() => _rxRunner == null && !_controller.IsStopping && !_controller.MasterEnabled, "all stop retires prescription");
+                Prescription.Master.IsChecked = true;
+                await Until(() => _controller.MasterEnabled, "prescription master synchronized");
+                await Task.Delay(250);
+                Check(triggers == afterStop + 3 && !_controller.IsPrescriptionRunning, "no prescription resume without new start");
+                checks.Add("处方图中文字段、预览零下发、双区 30→50→30 mm 到位、跨页作业互斥、全停后不续发");
                 MainTabs.SelectedIndex = 1;
                 BeginCalibration_Click(this, new RoutedEventArgs());
                 await Until(() => _calibrating && _controller.CalibrationMotorIndex == 0, "calibration session");
@@ -168,9 +211,13 @@ public partial class MainWindow
                 Check(_fileRecorder.Snapshot.FilePath == recordingPath, "reconnection does not replace recording file");
                 StopDepthMonitor();
                 await _controller!.DisconnectAsync();
-                await _fileRecorder.StopAsync();
+                await StopRecordingAsync();
                 RefreshRecordingBanner();
                 var recorded = _fileRecorder.Snapshot;
+                Check(File.ReadLines(Path.ChangeExtension(recorded.FilePath, "prescription.csv")).Count(row => row.StartsWith("sent,")) == 3 &&
+                    File.ReadLines(Path.ChangeExtension(recorded.FilePath, "nmea")).Any(row => row.Contains("RMC")),
+                    "prescription and GNSS recordings are finalized");
+                checks.Add("处方 CSV 与 NMEA 回放记录随 CAN 记录一起保存");
                 Check(recorded.State == CanRecordingState.Completed && recorded.WrittenFrames == recorded.ObservedFrames && recorded.WrittenFrames > 2000,
                     "CSV drains all frames beyond display capacity");
                 var lines = File.ReadAllLines(recorded.FilePath);
@@ -216,6 +263,70 @@ public partial class MainWindow
             }
             finally { Close(); }
         };
+    }
+
+    // Optional acceptance run for the external ArcGIS fixture. Never bundle field data.
+    private async Task CheckArcGisDepthMapAsync(string file, string output, List<string> checks)
+    {
+        Check(_canTransport?.IsSimulation == true, "map test requires simulated CAN");
+        MainTabs.SelectedItem = PrescriptionTab;
+        await Prescription.SelectFileAsync(file);
+        Check(Equals(Prescription.Field.SelectedItem, "Depth") && Prescription.Unit.SelectedIndex == 1,
+            "Depth selected in centimetres");
+        await Prescription.LoadLayerAsync();
+        Check(Prescription.Layer is { RequiresAlignment: true, Polygons.Count: 1620 } map &&
+            map.Polygons.Count(p => p.NoPrescription) == 486 && map.Polygons.Count(p => p.DepthMm > 0) == 1134,
+            Prescription.Message.Text);
+        checks.Add("直接加载 CGCS2000 原图，识别 Depth 厘米，1134 个有效图斑、486 个无处方图斑");
+        Check(Prescription.SourceKind == GnssSourceKind.Simulation && !Prescription.FieldChecked.IsEnabled,
+            "unconfigured GNSS defaults to simulation without field confirmation");
+        Prescription.SourceBox.SelectedIndex = (int)GnssSourceKind.Serial;
+        Prescription.FieldChecked.IsChecked = true;
+        Prescription.CorrectionEast.Text = "1";
+        Check(Prescription.NeedsFieldCheck, "correction changes invalidate field confirmation");
+        Prescription.CorrectionEast.Text = "0";
+        Prescription.SourceBox.SelectedIndex = (int)GnssSourceKind.Simulation;
+        checks.Add("模拟定位不接受现场确认，编辑校正量后需重新核对");
+        Prescription.Speed.Text = "36";
+        Prescription.Interval.Text = "100";
+        Prescription.Forward.Text = Prescription.RightOffset.Text = Prescription.Lag.Text = "0";
+        Prescription.Stable.Text = "2";
+        await TogglePrescriptionAsync(false);
+        await Until(() => _rxRunner?.Latest?.Decision.State == DecisionState.NoPrescription, "preview initial zero");
+        Check(_rxRunner!.LastSent == null && !_controller!.MasterEnabled, "preview does not dispatch");
+        await TogglePrescriptionAsync(false);
+        Prescription.Master.IsChecked = true;
+        await Until(() => _controller!.MasterEnabled && Prescription.StartButton.IsEnabled, "ready to start");
+        await TogglePrescriptionAsync(true);
+        var runner = _rxRunner ?? throw new InvalidOperationException(Prescription.Message.Text);
+        await Until(() => runner.Latest?.Decision.State == DecisionState.NoPrescription && runner.LastSent == null,
+            "wait for first target");
+        checks.Add("定位预览无下发，开启总开关并开始作业后在零值区等待首个有效目标");
+        foreach (var depth in new[] { 25, 50, 75, 100, 50 })
+        {
+            await Until(() => runner.LastSent?.Sample.Decision.Zone?.DepthMm == depth &&
+                DepthMotor!.Snapshot.Position == (depth - 20) * 640, $"simulated feedback for {depth} mm", 45000);
+            if (depth == 75)
+            {
+                await Task.Delay(250);
+                PreviewRenderer.Capture(this, Path.Combine(output, "depth-map-running.png"));
+            }
+        }
+        checks.Add("模拟驱动器依次反馈 25、50、75、100、50 mm 对应的位置");
+        await Until(() => runner.Latest?.Decision.State == DecisionState.NoPrescription, "hold after last zone", 45000);
+        await Task.Delay(1200);
+        Check(runner.Latest?.Decision.State == DecisionState.NoPrescription &&
+            runner.LastSent?.Sample.Decision.Zone?.DepthMm == 50 && DepthMotor!.Snapshot.Position == 19200,
+            "hold 50 mm in unprescribed cells");
+        PreviewRenderer.Capture(this, Path.Combine(output, "depth-map-hold.png"));
+        StopAll_Click(this, new RoutedEventArgs());
+        await Until(() => _rxRunner == null && !_controller!.MasterEnabled && !_controller.IsStopping, "map stopped");
+        await StopRecordingAsync();
+        var recorded = _fileRecorder.Snapshot;
+        Check(recorded.State == CanRecordingState.Completed && recorded.WrittenFrames == recorded.ObservedFrames &&
+            File.ReadLines(Path.ChangeExtension(recorded.FilePath, "prescription.csv")).Count(row => row.StartsWith("sent,")) == 5,
+            "exactly five commands recorded");
+        checks.Add("再次进入无处方区保持 50 mm，全部停止后核对日志共 5 次下发");
     }
 
     private async Task CheckCombinedDepthDashboardAsync(DepthControl.Can.SimulatedCanTransport transport,

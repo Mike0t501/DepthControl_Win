@@ -88,7 +88,7 @@ public partial class MainWindow
             {
                 if (_fileRecorder.Snapshot.State is CanRecordingState.Recording or CanRecordingState.WaitingForConnection)
                 {
-                    var stop = _fileRecorder.StopAsync();
+                    var stop = StopRecordingAsync();
                     RefreshRecordingBanner();
                     await stop;
                     return;
@@ -109,8 +109,10 @@ public partial class MainWindow
 
     private async Task StartCanRecordingAsync(string path)
     {
-        await _fileRecorder.StopAsync();
+        await StopRecordingAsync();
         _fileRecorder.Start(path);
+        _rxRecordingError = null;
+        Volatile.Write(ref _rxRecorder, new DepthControl.Prescription.PrescriptionRunRecorder(path));
         RefreshRecordingBanner();
     }
 
@@ -126,6 +128,12 @@ public partial class MainWindow
             CanRecordingState.Faulted => ("● 记录中断，文件不完整", "#A82323", "#FCE9E7"),
             _ => ("● 未开启文件记录", "#A82323", "#FCE9E7")
         };
+        if ((_rxRecorder?.Error ?? _rxRecordingError) is not null)
+        {
+            text += " · 处方记录不完整";
+            foreground = "#A82323";
+            background = "#FCE9E7";
+        }
         RecordingStateText.Text = text;
         RecordingStateText.Foreground = (Brush)new BrushConverter().ConvertFromString(foreground)!;
         RecordingBanner.BorderBrush = RecordingStateText.Foreground;
@@ -140,6 +148,7 @@ public partial class MainWindow
             _ => $"已写入 {state.WrittenFrames:N0} / 已采集 {state.ObservedFrames:N0} 帧 · {duration} · 清空显示不影响文件记录"
         };
         RecordingPathText.Text = string.IsNullOrEmpty(state.FilePath) ? "" : $"文件：{state.FilePath}";
+        if ((_rxRecorder?.Error ?? _rxRecordingError) is string error) RecordingDetailsText.Text = error;
         RecordButton.Content = state.State switch
         {
             CanRecordingState.Recording or CanRecordingState.WaitingForConnection => "停止文件记录",

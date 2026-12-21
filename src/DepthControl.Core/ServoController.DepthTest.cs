@@ -27,6 +27,7 @@ public sealed partial class ServoController
             cancellationToken.ThrowIfCancellationRequested();
             EnsureConnected();
             EnsureNoDepthTestLocked();
+            EnsureNoPrescriptionLocked();
             if (_stopRequests != 0 || _pendingSafetyReason is not null)
                 throw new InvalidOperationException("正在停止，请等待停止完成");
             if (_masterEnabled || _calibrationMotor.HasValue || _activeMotors.Count != 0)
@@ -60,11 +61,6 @@ public sealed partial class ServoController
         }, cancellationToken, test);
 
     internal Task StopDepthTestAsync(DepthTestSession test) => test.RequiresStop ? StopAllCoreAsync(test) : Task.CompletedTask;
-
-    private static async Task AwaitDepthTestStopAsync(Task<Exception?> completion)
-    {
-        if (await completion.ConfigureAwait(false) is { } failure) throw new IOException(failure.Message, failure);
-    }
 
     internal void EndDepthTest(DepthTestSession test)
     {

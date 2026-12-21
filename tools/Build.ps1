@@ -1,6 +1,7 @@
 param(
     [string]$Dotnet,
     [switch]$Publish,
+    [switch]$VerifyPrescription,
     [string]$VerificationDirectory
 )
 $ErrorActionPreference = 'Stop'
@@ -34,6 +35,27 @@ try {
 
     & $Dotnet build DepthControl.sln -c Release --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+    if ($VerifyPrescription) {
+        # Run the offline acceptance stages in order, before the full desktop regression.
+        $stages = @(
+            'PrescriptionMapTests&FullyQualifiedName!~Wgs84Fixes',
+            'GnssSourceTests|RowPositionCalculatorTests|FieldTrackTests|Wgs84Fixes',
+            'PrescriptionPolicyTests|PrescriptionRunnerTests|PrescriptionReplayTests',
+            'PrescriptionControllerTests',
+            'PrescriptionRunRecorderTests|PrescriptionSettingsStoreTests'
+        )
+        for ($i = 0; $i -lt $stages.Count; $i++) {
+            $stage = $i + 1
+            $filter = ($stages[$i].Split('|') | ForEach-Object { "FullyQualifiedName~$_" }) -join '|'
+            $report = "stage-$stage.trx"
+            Write-Host "Prescription $stage/5  $($stages[$i])"
+            & $Dotnet test tests/DepthControl.Tests/DepthControl.Tests.csproj -c Release --no-build --nologo --filter $filter --logger "trx;LogFileName=$report" --results-directory $testResults
+            if ($LASTEXITCODE -ne 0) { throw "Prescription stage $stage failed" }
+            [xml]$trx = Get-Content -LiteralPath (Join-Path $testResults $report) -Raw -Encoding UTF8
+            $counts = $trx.TestRun.ResultSummary.Counters
+            if ([int]$counts.passed -lt 1 -or $counts.passed -ne $counts.total) { throw "Incomplete stage $stage" }
+        }
+    }
     & $Dotnet test tests/DepthControl.Tests/DepthControl.Tests.csproj -c Release --no-build --nologo --logger 'trx;LogFileName=all-tests.trx' --results-directory $testResults
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
     & $Dotnet src/DepthControl.Desktop/bin/Release/net10.0-windows/DepthControl.dll --simulate --profile $smokeProfile --smoke-test $smokeResults
@@ -48,7 +70,10 @@ try {
         & $Dotnet publish src/DepthControl.MotorBench/DepthControl.MotorBench.csproj -c Release -r win-x64 --self-contained true -o $outputDirectory --nologo
         if ($LASTEXITCODE -ne 0) { throw 'Motor bench publish failed' }
         Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination $outputDirectory
-        Copy-Item -LiteralPath (Join-Path $projectRoot 'docs') -Destination $outputDirectory -Recurse -Force
+        # Field shapefiles and their ArcGIS metadata in docs/DepthMap belong to the local workspace.
+        $packageDocs = Join-Path $outputDirectory 'docs'
+        New-Item -ItemType Directory -Path $packageDocs -Force | Out-Null
+        Get-ChildItem -LiteralPath (Join-Path $projectRoot 'docs') -File -Filter '*.md' | Copy-Item -Destination $packageDocs -Force
         if (Test-Path -LiteralPath (Join-Path $projectRoot 'prerequisites')) {
             Copy-Item -LiteralPath (Join-Path $projectRoot 'prerequisites') -Destination $outputDirectory -Recurse -Force
         }
@@ -59,6 +84,9 @@ try {
         $verificationOutput = Join-Path $outputDirectory 'verification'
         New-Item -ItemType Directory -Path $verificationOutput -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $testResults 'all-tests.trx') -Destination $verificationOutput
+        if ($VerifyPrescription) {
+            Get-ChildItem -LiteralPath $testResults -Filter 'stage-*.trx' | Copy-Item -Destination $verificationOutput
+        }
         Copy-Item -LiteralPath $smokeResults -Destination $verificationOutput -Recurse -Force
         if ($VerificationDirectory) {
             $verificationSource = (Resolve-Path -LiteralPath $VerificationDirectory).Path

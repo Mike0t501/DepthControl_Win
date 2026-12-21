@@ -22,7 +22,7 @@ internal static class PreviewRenderer
             try
             {
                 Directory.CreateDirectory(directory);
-                var names = new[] { "01-control-monitor", "02-calibration", "03-settings", "04-log", "05-depth-test" };
+                var names = new[] { "01-control-monitor", "02-calibration", "03-settings", "04-log", "05-depth-test", "06-prescription" };
                 if (tabs.Items.Count != names.Length)
                     throw new InvalidOperationException("Preview names must match the desktop tabs.");
                 var monitor = window.FindName("DepthMonitor") as DepthMonitorPanel
@@ -30,6 +30,11 @@ internal static class PreviewRenderer
                 for (var index = 0; index < names.Length; index++)
                 {
                     tabs.SelectedIndex = index;
+                    if (index == 5 && window is MainWindow main)
+                    {
+                        await main.Prescription.LoadDemoAsync();
+                        if (main.Prescription.Layer == null) throw new InvalidOperationException(main.Prescription.Message.Text);
+                    }
                     await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                     window.UpdateLayout();
                     Capture(window, Path.Combine(directory, names[index] + ".png"));

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- SharpProj uses the matching .NET C++/CLI host, including during offline deployment. -->
+    <UseIJWHost>true</UseIJWHost>
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1900</WarningsNotAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../DepthControl.Core/DepthControl.Core.csproj" />
+    <EmbeddedResource Include="../../samples/prescription/DepthDemo.shp" LogicalName="DepthDemo.shp" />
+    <PackageReference Include="NetTopologySuite.IO.Esri.Shapefile" Version="1.2.0" />
+    <PackageReference Include="SharpProj" Version="9.5001.295" />
+    <PackageReference Include="System.IO.Ports" Version="10.0.10" />
+  </ItemGroup>
+</Project>

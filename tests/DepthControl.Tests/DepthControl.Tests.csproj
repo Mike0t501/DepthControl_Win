@@ -11,5 +11,7 @@
     <Using Include="Xunit" />
     <ProjectReference Include="../../src/DepthControl.Core/DepthControl.Core.csproj" />
     <ProjectReference Include="../../src/DepthControl.Can/DepthControl.Can.csproj" />
+    <ProjectReference Include="../../src/DepthControl.Prescription/DepthControl.Prescription.csproj" />
+    <Content Include="../../samples/prescription/DepthDemo.*" Link="samples/prescription/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -3,7 +3,9 @@
     <Grid DockPanel.Dock="Top" Margin="0,0,0,14">
       <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
       <StackPanel><TextBlock Text="播深控制" FontSize="28" FontWeight="Bold" /><TextBlock Text="YZ 伺服 · 限位标定 / 深度下发 · CANBoard 电压监测" Foreground="#587269" Margin="0,5,0,0" /></StackPanel>
-      <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"><TextBlock x:Name="ConnectionBadge" Text="● 未连接" Foreground="#63766E" VerticalAlignment="Center" Margin="12,0" /><Button Content="全部停止" Background="#B53232" FontSize="19" FontWeight="Bold" Width="160" Click="StopAll_Click" ToolTip="关闭总开关并取消所有待执行运动；USB断开时无法保证电机收到停机帧" /></StackPanel>
+      <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+        <TextBlock x:Name="PrescriptionBadge" FontWeight="Bold" Foreground="#116B57" MaxWidth="260" TextTrimming="CharacterEllipsis"/>
+        <TextBlock x:Name="ConnectionBadge" Text="● 未连接" Foreground="#63766E" VerticalAlignment="Center" Margin="12,0" /><Button Content="全部停止" Background="#B53232" FontSize="19" FontWeight="Bold" Width="160" Click="StopAll_Click" ToolTip="关闭总开关并取消所有待执行运动；USB断开时无法保证电机收到停机帧" /></StackPanel>
     </Grid>
     <Border DockPanel.Dock="Bottom" Background="#E3EBE6" CornerRadius="6" Padding="12,9" Margin="0,10,0,0"><TextBlock x:Name="StatusText" Text="选择模拟设备可离线体验；连接设备不会自动执行目标。" TextWrapping="Wrap" /></Border>
     <Border DockPanel.Dock="Top" Style="{StaticResource Card}">
@@ -248,6 +250,7 @@
             </ScrollViewer>
         </DockPanel>
       </TabItem>
+      <TabItem x:Name="PrescriptionTab" Header="处方播深"><local:PrescriptionPanel x:Name="Prescription"/></TabItem>
     </TabControl>
   </DockPanel>
 </Window>

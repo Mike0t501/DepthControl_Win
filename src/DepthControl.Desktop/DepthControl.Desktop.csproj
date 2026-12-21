@@ -10,6 +10,8 @@
   <ItemGroup>
     <ProjectReference Include="../DepthControl.Core/DepthControl.Core.csproj" />
     <ProjectReference Include="../DepthControl.Can/DepthControl.Can.csproj" />
+    <ProjectReference Include="../DepthControl.Prescription/DepthControl.Prescription.csproj" />
+    <Content Include="../../samples/prescription/DepthDemo.*" Link="samples/prescription/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../../native/gcan/win-x64/**/*" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

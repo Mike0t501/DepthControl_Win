@@ -1,4 +1,39 @@
-# 验证记录（2026-11-15，Windows 1.0.1）
+# Windows 播深控制验证记录
+
+## 1.5.1 处方播深验证范围
+
+按计划验证时运行 `./tools/Build.ps1 -VerifyPrescription -Publish`。五组测试依次检查离线图层、定位与几何补偿、作业决策与回放、模拟伺服、桌面参数与记录。任一组失败、跳过或未发现用例都会停止，只有全部通过才执行全量回归、WPF 模拟操作和打包。发布包的 `verification/stage-1.trx` 至 `stage-5.trx` 保存各组结果。
+
+另将 ZIP 解压至独立目录，使用不同的 `--profile` 配合 `--simulate`，分别执行 `--render-preview`、`--render-preview` 加 `--preview-min-size` 和 `--smoke-test`，各自指定新的输出目录。核对两张 `06-prescription.png`、模拟作业截图与 `result.json`。投影上下文禁止从网络下载资源，冒烟流程从解压目录加载中文字段的双区样图，检查预览无位置命令、作业往返 30 → 50 → 30 mm、跨页反馈及全停后不续发。第六阶段台架与田间试验独立留证。
+
+运行 `tools/Build.ps1 -Publish` 时依次执行 Release 构建、自动测试和隔离配置目录的 WPF 模拟检查。按运行时间查找 `artifacts/verification/1.5.1/<时间>/`，核对 `test-results/all-tests.trx` 和 `ui-smoke/result.json`。相应发布包的 `verification/` 内含 `all-tests.trx` 和 `ui-smoke/`。下表列出应检查的行为，各次执行结果以对应记录为准。
+
+| 验证项 | 核对要点 |
+| --- | --- |
+| 面图层 | 核对 mm 与 cm、坐标转换、缺失 .prj 提示、无效图斑、孔洞、共边与重叠冲突。 |
+| GNSS | 检查分包与粘包、校验和、经纬度半球、节到 km/h、无效定位、重复和逆序时间、跨日、模拟往返和回放取消。 |
+| 处方决策 | 以前后偏移 -1.5 m、向东 7.2 km/h、滞后 1 s 为例，查图点应位于天线以东 0.5 m。检查超时、低速、出界保持及恢复后的重新确认。 |
+| 设备隔离 | 预览不下发。正式控制要求总开关和独立启动。模拟轨迹、回放不能驱动物理电机。停止或故障后旧任务不能继续下发。 |
+| 界面和记录 | 依[使用说明第 8 节](USER_GUIDE.md#8-处方播深)预览演示图并在模拟设备上作业，核对 30/50 mm、反馈、停止和再次开始。检查 CAN、处方、原始定位三个文件以及同名保护。 |
+
+### ArcGIS 原图专项
+
+完整工作区中的 `docs/DepthMap/Export_Output.shp` 及配套文件用于原图验证。缺少该文件时，自动化测试使用小型参考图层，不能据此认定原图通过。原图测试按上述五个阶段分别覆盖全图中心点及独立反算点、WGS84 模拟定轨与校正方向、7.2 km/h 和 100 ms 间隔的 RMC 往返决策、模拟 ID 11 伺服及未核对时的实机启动限制、记录字段与配置。
+
+发布后可从项目根目录执行以下 PowerShell 命令。专项程序需要指定的 1620 图斑原图和全新的隔离配置目录，使用模拟 CAN，不打开串口。原图和含现场坐标的专项日志只留在本地。
+
+```powershell
+$run = Join-Path $PWD ("artifacts/verification/1.5.1/field-" + [guid]::NewGuid().ToString('N'))
+$map = (Resolve-Path 'docs/DepthMap/Export_Output.shp').Path
+& .\artifacts\DepthControl-1.5.1-win-x64\DepthControl.exe --simulate --profile "$run/profile" --smoke-test "$run/results" --depth-map "$map" | Out-Null
+Get-Content "$run/results/result.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+```
+
+核对 `passed`、两张 `depth-map-*.png`、CAN CSV、处方 CSV 和 NMEA。桌面专项按 36 km/h 加速演练，100 ms 一帧，前后、左右和滞后均为 0，连续确认 2 帧。单程应依次到达 25、50、75、100、50 mm，末端无处方区保持 50 mm。模拟速度只用于缩短软件验证时间。
+
+本轮软件验证不涉及真实串口、CAN 或机械运动。接收机输出、控制响应、真实播深与停机效果需按[硬件验收表](HARDWARE_ACCEPTANCE.md)实测。以下保留历史版本记录，尤其是早期的 15 秒定位超时和多路试验，不作为 1.5.1 的运行规则或实测结果。
+
+## 历史验证记录（2026-11-15，Windows 1.0.1）
 
 ## 已完成
 

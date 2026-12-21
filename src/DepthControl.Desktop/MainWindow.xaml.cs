@@ -67,6 +67,7 @@ public partial class MainWindow : Window
         _loading = false;
         LoadCalibration();
         InitializeDepthTrial();
+        InitializePrescription();
         UpdateControls();
         _logTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(250), DispatcherPriority.Background, (_, _) => FlushLogs(), Dispatcher);
         _logTimer.Start();
@@ -147,7 +148,7 @@ public partial class MainWindow : Window
     private void SyncMaster(bool enabled)
     {
         _syncMaster = true;
-        try { MasterBox.IsChecked = enabled; }
+        try { MasterBox.IsChecked = Prescription.Master.IsChecked = enabled; }
         finally { _syncMaster = false; }
     }
     private void CancelPendingMotion()
@@ -185,6 +186,7 @@ public partial class MainWindow : Window
             {
                 if (_controller != controller) return;
                 Status(text); EnqueueDisplayLog($"{DateTimeOffset.Now:HH:mm:ss.fff} ERROR {text}");
+                if (_rxAutomatic && !controller.MasterEnabled) _rxFault = text;
                 if (!controller.MasterEnabled) { CancelPendingMotion(); SyncMaster(false); }
                 if (!controller.IsConnected) { _calibrating = false; _jogHeld = false; }
                 UpdateControls();
@@ -198,7 +200,7 @@ public partial class MainWindow : Window
     private async void Disconnect_Click(object sender, RoutedEventArgs e) => await Run(async () =>
     {
         CancelPendingMotion();
-        try { await StopDepthTrialAsync(); }
+        try { await StopPrescriptionRunAsync(); await StopDepthTrialAsync(); }
         finally
         {
             StopDepthMonitor();
@@ -218,13 +220,14 @@ public partial class MainWindow : Window
         if (_loading || _syncMaster || _controller == null) return;
         var controller = _controller;
         if (MasterBox.IsChecked != true) CancelPendingMotion();
-        await Run(async () => { await Controller.SetMasterEnabledAsync(MasterBox.IsChecked == true); }, MasterBox.IsChecked == true ? "总开关已开启，等待点击下发。" : "总开关已关闭。");
+        await Run(async () => { await Controller.SetMasterEnabledAsync(MasterBox.IsChecked == true); }, MasterBox.IsChecked == true ? "总开关已开启，等待手动下发或开始作业。" : "总开关已关闭。");
         if (ReferenceEquals(_controller, controller)) SyncMaster(controller.MasterEnabled);
     }
     private async void StopAll_Click(object sender, RoutedEventArgs e) => await Run(async () =>
     {
         CancelPendingMotion();
         CancelDepthTrial();
+        _rxLifetime?.Cancel();
         var couldSend = _controller?.IsConnected == true;
         try { if (_controller != null) await _controller.StopAllAsync(); }
         finally { _jogStartCancellation?.Cancel(); _jogHeld = false; _calibrating = false; SyncMaster(false); }
@@ -258,14 +261,15 @@ public partial class MainWindow : Window
         ConnectButton.IsEnabled = !connected && !_connecting && !IsDepthTrialRunning; DisconnectButton.IsEnabled = connected && !_connecting;
         BackendBox.IsEnabled = DeviceIndexBox.IsEnabled = ChannelBox.IsEnabled = BitrateBox.IsEnabled = !connected && !_connecting;
         MasterBox.IsEnabled = available && !_calibrating;
-        BeginCalibrationButton.IsEnabled = available && !_calibrating;
+        BeginCalibrationButton.IsEnabled = available && !_calibrating && !_rxAutomatic;
         EndCalibrationButton.IsEnabled = _calibrating;
         JogPlusButton.IsEnabled = JogMinusButton.IsEnabled = available && _calibrating;
-        CalibrationPanel.IsEnabled = DepthCalibrationButton.IsEnabled = DepthMotor is not null && !IsDepthTrialRunning;
-        DepthTargetBox.IsEnabled = DepthMotor is not null && !IsDepthTrialRunning;
+        CalibrationPanel.IsEnabled = DepthCalibrationButton.IsEnabled = DepthMotor is not null && !IsDepthTrialRunning && !_rxAutomatic;
+        DepthTargetBox.IsEnabled = DepthMotor is not null && !IsDepthTrialRunning && !_rxAutomatic;
         DepthNodeEnabledBox.IsEnabled = DepthMotor is not null && !connected && !_connecting;
         NodeMappingList.IsEnabled = TriggerBox.IsEnabled = !connected && !_connecting;
-        UpdateDepthReadout(available && !_calibrating && masterEnabled);
+        UpdateDepthReadout(available && !_calibrating && masterEnabled && !_rxAutomatic);
+        UpdatePrescriptionControls();
         ConnectionBadge.Text = _connecting ? "● 正在连接" : connected ? BackendBox.SelectedIndex == 1 ? "● 模拟设备已连接" : "● CAN 已连接" : "● 未连接";
         ConnectionBadge.Foreground = new System.Windows.Media.SolidColorBrush(connected ? System.Windows.Media.Color.FromRgb(17,107,87) : System.Windows.Media.Color.FromRgb(99,118,110));
         UpdateDepthTrialControls();
@@ -285,6 +289,7 @@ public partial class MainWindow : Window
             null => "未配置节点 11，请在参数设置中检查节点映射。",
             { Enabled: false } => "节点 11 已停用，可断开连接后在参数设置中启用。",
             _ when IsDepthTrialRunning => "播深性能测试正在控制单体。",
+            _ when _rxAutomatic => "处方播深正在控制单体。手动接管前请先停止作业。",
             _ when !calibrated => "完成限位标定和深度拟合后，可以下发目标。",
             _ when _controller?.IsConnected != true => "请连接 CAN 设备。",
             { OnlineText: "报警" } => "节点 11 伺服报警，请检查驱动器。",
@@ -515,14 +520,15 @@ public partial class MainWindow : Window
         e.Cancel = true; if (_closing) return; _closing = true; CancelPendingMotion(); IsEnabled = false;
         try
         {
-            try { await StopDepthTrialAsync(); }
+            try { await StopPrescriptionRunAsync(); await StopDepthTrialAsync(); }
             finally { StopDepthMonitor(); if (_controller != null) await _controller.DisposeAsync(); }
         }
         catch (Exception ex) { MessageBox.Show(this, "停机未能确认：" + ex.Message + "\n请在设备侧确认机构已停止。", "连接异常", MessageBoxButton.OK, MessageBoxImage.Warning); }
         finally
         {
             DetachTrafficSource();
-            await _fileRecorder.StopAsync();
+            Prescription.ClosePanel();
+            await StopRecordingAsync();
             if (_fileRecorder.Snapshot.State == CanRecordingState.Faulted)
                 MessageBox.Show(this, "CAN 记录文件不完整：" + _fileRecorder.Snapshot.Error + "\n" + _fileRecorder.Snapshot.FilePath,
                     "文件记录异常", MessageBoxButton.OK, MessageBoxImage.Warning);

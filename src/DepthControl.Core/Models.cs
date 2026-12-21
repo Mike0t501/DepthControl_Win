@@ -47,6 +47,8 @@ public sealed record ServoSnapshot(int MotorIndex, int NodeId, bool Online = fal
 public interface ICanTransport : IAsyncDisposable
 {
     bool IsConnected { get; }
+    // Unknown backends are treated as physical equipment.
+    bool IsSimulation => false;
     event Action<CanFrame>? FrameReceived;
     event Action<string>? Faulted;
     Task ConnectAsync(CanConnectionOptions options, CancellationToken cancellationToken = default);

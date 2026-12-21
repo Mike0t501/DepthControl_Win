@@ -39,6 +39,7 @@ public sealed partial class SimulatedCanTransport : ICanTransport, ICanTrafficSo
     private CanConnectionOptions connectionOptions = new();
     private bool trafficSessionOpened;
     public bool IsConnected => connected;
+    public bool IsSimulation => true;
     public string BoardDescription => "离线模拟 · 8 路播深伺服与电压监测";
     public double SimulationSpeedFactor { get; set; } = 1;
     public ConcurrentQueue<CanFrame> SentFrames { get; } = new();
