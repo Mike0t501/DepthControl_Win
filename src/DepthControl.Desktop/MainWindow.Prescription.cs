@@ -203,7 +203,7 @@ public partial class MainWindow
         {
             if (_rxShown?.Decision.State != d.State) _rxHoldSince = sample.ReceivedTicks;
             _rxShown = sample;
-            panel.MapView.Show(d);
+            panel.MapView.Show(d, fix.CourseDeg, fix.SpeedKmh);
             panel.Motion.Text = fix.Valid
                 ? $"速度 {fix.SpeedKmh:0.00} km/h    航向 {fix.CourseDeg?.ToString("0.#°") ?? "—"}"
                 : "速度 — km/h    航向 —";

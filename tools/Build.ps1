@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Dotnet,
     [switch]$Publish,
     [switch]$VerifyPrescription,
@@ -42,7 +42,7 @@ try {
             'GnssSourceTests|RowPositionCalculatorTests|FieldTrackTests|Wgs84Fixes',
             'PrescriptionPolicyTests|PrescriptionRunnerTests|PrescriptionReplayTests',
             'PrescriptionControllerTests',
-            'PrescriptionRunRecorderTests|PrescriptionSettingsStoreTests'
+            'PrescriptionRunRecorderTests|PrescriptionSettingsStoreTests|PrescriptionViewportTests'
         )
         for ($i = 0; $i -lt $stages.Count; $i++) {
             $stage = $i + 1

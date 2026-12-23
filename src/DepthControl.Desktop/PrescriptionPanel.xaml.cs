@@ -11,6 +11,20 @@ namespace DepthControl.Desktop;
 
 public partial class PrescriptionPanel : UserControl
 {
+    private static readonly Brush SecondaryButtonBackground = FrozenBrush(Color.FromRgb(223, 233, 228));
+    private static readonly Brush HudBorderBrush = FrozenBrush(Color.FromRgb(195, 210, 201));
+    private static readonly Brush FollowBadgeBackground = FrozenBrush(Color.FromArgb(230, 231, 243, 237));
+    private static readonly Brush FollowBadgeBorder = FrozenBrush(Color.FromRgb(156, 196, 181));
+    private static readonly Brush PickingBadgeBackground = FrozenBrush(Color.FromArgb(235, 255, 248, 220));
+    private static readonly Brush PickingBadgeBorder = FrozenBrush(Color.FromRgb(217, 178, 95));
+
+    private static SolidColorBrush FrozenBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
     private PrescriptionSettingsStore? store;
     private PrescriptionSettings saved = new();
     private MapPoint start, end;
@@ -48,6 +62,7 @@ public partial class PrescriptionPanel : UserControl
             ReplayOptions.Visibility = VisibleIf(SourceKind == GnssSourceKind.Replay);
             Changed?.Invoke();
         };
+        MapView.ViewStateChanged += UpdateMapControls;
         MapView.Picked += point =>
         {
             if (pickingReference)
@@ -63,6 +78,7 @@ public partial class PrescriptionPanel : UserControl
             DescribeRoute();
             Notice("模拟轨迹已更新。");
         };
+        UpdateMapControls();
     }
 
     private static Visibility VisibleIf(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
@@ -250,6 +266,90 @@ public partial class PrescriptionPanel : UserControl
     }
 
     private void Fit_Click(object sender, RoutedEventArgs e) => MapView.Fit();
+
+    private void Follow_Click(object sender, RoutedEventArgs e)
+    {
+        if (!MapView.AutoFollow)
+        {
+            pickingReference = false;
+            MapView.AutoFollow = true;
+        }
+        else
+        {
+            MapView.AutoFollow = false;
+        }
+    }
+
+    private void Recenter_Click(object sender, RoutedEventArgs e)
+    {
+        pickingReference = false;
+        MapView.AutoFollow = true;
+    }
+
+    private void Orientation_Click(object sender, RoutedEventArgs e)
+    {
+        pickingReference = false;
+        MapView.HeadingUp = !MapView.HeadingUp;
+    }
+
+    private void ZoomIn_Click(object sender, RoutedEventArgs e) => MapView.ZoomIn();
+    private void ZoomOut_Click(object sender, RoutedEventArgs e) => MapView.ZoomOut();
+
+    private void UpdateMapControls()
+    {
+        bool hasLayer = MapView.HasLayer;
+        bool follow = MapView.AutoFollow;
+        bool headingUp = MapView.HeadingUp;
+        bool picking = MapView.Picking;
+
+        FollowButton.Content = follow ? "● 自动跟随" : "○ 自动跟随";
+        FollowButton.Background = follow ? (Brush)FindResource("Accent") : SecondaryButtonBackground;
+        FollowButton.Foreground = follow ? Brushes.White : (Brush)FindResource("Ink");
+        FollowButton.FontWeight = follow ? FontWeights.SemiBold : FontWeights.Normal;
+
+        OrientationText.Text = headingUp ? "车头" : "北向";
+        OrientationButton.BorderBrush = headingUp && follow ? (Brush)FindResource("Accent") : HudBorderBrush;
+        CompassTransform.Angle = -MapView.ActiveRotationDeg;
+        OrientationButton.Visibility = VisibleIf(hasLayer);
+        ZoomControls.Visibility = VisibleIf(hasLayer);
+        ZoomInButton.IsEnabled = ZoomOutButton.IsEnabled = hasLayer;
+
+        if (!hasLayer)
+        {
+            FollowStatusBadge.Visibility = Visibility.Collapsed;
+            RecenterButton.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (picking)
+        {
+            FollowStatusText.Text = "＋ 点选图上位置（暂停跟随）";
+            FollowStatusText.Foreground = Brushes.SaddleBrown;
+            FollowStatusBadge.Background = PickingBadgeBackground;
+            FollowStatusBadge.BorderBrush = PickingBadgeBorder;
+            FollowStatusBadge.Visibility = Visibility.Visible;
+            RecenterButton.Visibility = Visibility.Collapsed;
+        }
+        else if (follow && MapView.HasFocus)
+        {
+            FollowStatusText.Text = headingUp ? "● 车头跟随中" : "● 视角跟随中";
+            FollowStatusText.Foreground = (Brush)FindResource("Accent");
+            FollowStatusBadge.Background = FollowBadgeBackground;
+            FollowStatusBadge.BorderBrush = FollowBadgeBorder;
+            FollowStatusBadge.Visibility = Visibility.Visible;
+            RecenterButton.Visibility = Visibility.Collapsed;
+        }
+        else if (!follow && MapView.HasFocus)
+        {
+            FollowStatusBadge.Visibility = Visibility.Collapsed;
+            RecenterButton.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            FollowStatusBadge.Visibility = Visibility.Collapsed;
+            RecenterButton.Visibility = Visibility.Collapsed;
+        }
+    }
     private void PickReference_Click(object sender, RoutedEventArgs e)
     {
         pickingReference = MapView.Picking = true;

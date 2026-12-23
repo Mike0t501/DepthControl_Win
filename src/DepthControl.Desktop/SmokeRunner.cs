@@ -122,6 +122,17 @@ public partial class MainWindow
                 MainTabs.SelectedItem = PrescriptionTab;
                 await Task.Delay(175);
                 Check(triggers == afterStop + 2, "only one target per depth");
+                Check(Prescription.MapView.AutoFollow && Prescription.MapView.EffectiveFollowing, "prescription map auto-follows live vehicle");
+                Prescription.MapView.ZoomIn();
+                Check(Prescription.MapView.AutoFollow && Prescription.MapView.ZoomLevel > 1.2, "zooming keeps auto-follow active");
+                Prescription.MapView.HeadingUp = true;
+                Check(Prescription.MapView.HeadingUp && Prescription.MapView.AutoFollow, "heading-up follow mode activates");
+                Prescription.MapView.HeadingUp = false;
+                Prescription.MapView.Fit();
+                Check(!Prescription.MapView.AutoFollow && Prescription.MapView.ZoomLevel == 1.0, "fit disengages auto-follow");
+                Prescription.MapView.AutoFollow = true;
+                Check(Prescription.MapView.AutoFollow && Prescription.MapView.EffectiveFollowing, "auto-follow resumes cleanly");
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 PreviewRenderer.Capture(this, Path.Combine(output, "prescription-connected.png"));
                 await Until(() => _rxRunner?.LastSent?.Sample.Decision.Zone?.DepthMm == 30 && DepthMotor.Snapshot.Position == 6400,
                     "return leg reaches zone 1 target");
@@ -132,7 +143,7 @@ public partial class MainWindow
                 await Until(() => _controller.MasterEnabled, "prescription master synchronized");
                 await Task.Delay(250);
                 Check(triggers == afterStop + 3 && !_controller.IsPrescriptionRunning, "no prescription resume without new start");
-                checks.Add("处方图中文字段、预览零下发、双区 30→50→30 mm 到位、跨页作业互斥、全停后不续发");
+                checks.Add("处方图中文字段、预览零下发、双区 30→50→30 mm 到位、视角自动跟随与车头/全图切换、跨页作业互斥、全停后不续发");
                 MainTabs.SelectedIndex = 1;
                 BeginCalibration_Click(this, new RoutedEventArgs());
                 await Until(() => _calibrating && _controller.CalibrationMotorIndex == 0, "calibration session");
@@ -309,7 +320,14 @@ public partial class MainWindow
             if (depth == 75)
             {
                 await Task.Delay(250);
+                Check(Prescription.MapView.AutoFollow && Prescription.MapView.EffectiveFollowing && Prescription.MapView.ZoomLevel > 3.0,
+                    "large ArcGIS field zooms in while auto-following");
                 PreviewRenderer.Capture(this, Path.Combine(output, "depth-map-running.png"));
+                Prescription.MapView.HeadingUp = true;
+                Check(Math.Abs(Prescription.MapView.ActiveRotationDeg) > 5.0, "heading-up rotates the map along field course");
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                PreviewRenderer.Capture(this, Path.Combine(output, "depth-map-heading-up.png"));
+                Prescription.MapView.HeadingUp = false;
             }
         }
         checks.Add("模拟驱动器依次反馈 25、50、75、100、50 mm 对应的位置");
