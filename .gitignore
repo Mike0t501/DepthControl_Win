@@ -12,3 +12,6 @@ Thumbs.db
 /native/gcan/
 /prerequisites/vcredist_x64.exe
 /reference/YZ_MOTOR_SN2.eds
+
+# Local field test prescription map data (not distributed).
+/docs/DepthMap/
